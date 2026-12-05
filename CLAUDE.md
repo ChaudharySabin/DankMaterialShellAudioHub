@@ -5,8 +5,11 @@ switch outputs, connect devices, switch Hi-Fi / LE Audio modes, and control ANC 
 
 ## Layout
 
-- `plugin.json` — manifest. Plugin id is `audioHub` (must match every `I18n.trFor("audioHub", …)` call).
-- `AudioHubWidget.qml` — the whole UI: bar pills, popout, Control Center tile. No logic beyond state + calling the backend.
+- `plugin.json` — manifest (composite: `components.daemon` + `components.widget`, plus `settings`). Plugin id is `audioHub` (must match every `I18n.trFor("audioHub", …)` call).
+- `AudioHubWidget.qml` — bar pills, popout, Control Center tile. Created once per bar (3 instances here), so nothing here may run "once": no IPC, toasts or restores.
+- `AudioHubDaemon.qml` — created once: IPC handler (`dms ipc call audioHub …`), remember/restore last mode, low-battery toasts. Talks to widgets through `PluginService` global vars (`busy`, `kick`, `noiseKick`).
+- `AudioHubSettings.qml` — settings page (`PluginSettings`).
+- `AudioHub.js` — shared pure helpers (`.pragma library`).
 - `bin/audio-hub` — bash backend. **All system work happens here** (bluetoothctl, pactl, sonyctl, earbuds). It prints JSON or a one-line message; non-zero exit = error, and its stdout is shown to the user in a toast.
 - `bin/sony-power-off` — Python helper: powers a Sony headset off over its RFCOMM control channel (SDP lookup via libbluetooth, Gadgetbridge framing; V2 payload `24 03 01`, V1 `22 00 01`). `sonyctl` can't do this. The channel takes one client, so `audio-hub power-off` stops `sonyd` around it. Must stay executable.
 - `README.md` — user-facing install docs.
@@ -16,17 +19,24 @@ Keep this split: UI in QML, system calls in the script. Don't run shell commands
 ## Backend (`bin/audio-hub`)
 
 ```
-audio-hub status                      # JSON {defaultSink, devices[], sinks[]}
-audio-hub connect|disconnect <MAC>
+audio-hub status                      # JSON {defaultSink, defaultSource, devices[], sinks[], sources[]}
+audio-hub connect|toggle <MAC> [bredr]
+audio-hub disconnect <MAC>
 audio-hub set-sink <sink-name>        # also moves playing streams
+audio-hub set-source <source-name>
+audio-hub set-volume <sink> <0-150>
+audio-hub set-mute sink|source <name> [toggle|1|0]
 audio-hub set-mode <MAC> hifi|lowlat|lowlat_mic|call
-audio-hub noise-get <MAC>             # {"mode": anc|ambient|off|unknown|unsupported, "level": N}
+audio-hub noise-get <MAC>             # {"mode": anc|ambient|off|unknown|unsupported, "level": N, "eq"?, "batteries"?}
 audio-hub noise-set <MAC> anc|ambient|off [level]
+audio-hub sony-eq <MAC> <preset>
+audio-hub sony-dsee <MAC> on|off|auto
 audio-hub power-off <MAC>             # Sony only; status shows canPowerOff
 ```
 
 - Modes map to PipeWire card profiles: `hifi` → `a2dp-sink*` (prefers LDAC), `lowlat` → `bap-sink`, `lowlat_mic` → `bap-duplex`, `call` → `headset-head-unit*`.
-- If the wanted profile isn't on the card, the script sets `bluetoothctl bearer <MAC> le|bredr`, reconnects and waits for it.
+- If the wanted profile isn't on the card, the script first connects just that service's UUID (fast), then falls back to `bluetoothctl bearer <MAC> le|bredr` + reconnect.
+- Each device has `cardId` (PipeWire card index, new on every reconnect); the daemon uses it to spot reconnects that happen between polls.
 - Device type comes from the name (`control_of`): `sony` → `sonyctl` (AUR `sony-device-center`, daemon `sonyd`), `galaxy` → `earbuds` (AUR), else `none`.
 - Uses `pactl -f json` + `jq` for parsing. Keep it `bash -n` clean; run `shellcheck -S warning bin/audio-hub` if available.
 - The file must stay executable in git (`git update-index --chmod=+x bin/audio-hub`).
@@ -44,6 +54,9 @@ Testing without hardware: put fake `bluetoothctl` / `pactl` / `sonyctl` / `earbu
 - `hub` is only reassigned when the status JSON actually changed (`lastStatus`), so Repeaters don't rebuild every poll. Keep that.
 - All user-facing strings: `I18n.trFor("audioHub", "…")` with the literal id.
 - Errors: `ToastService.showError(title, message)`.
+- The *installed* DMS (2.1.2, source under `/run/user/1000/dms-shell/<hash>/`) is older than the dux-shell checkout: no `pillWheelAction` / `pillMiddleClickAction` (we use our own `PillInput` MouseArea). Check APIs there.
+- `DDropdown`: `showLabel: false` also hides the selected value. Leave `text` empty instead for a compact dropdown. Set `currentValue` in `Component.onCompleted` too, not only on change.
+- DMS doesn't reload `~/.config/dms/plugin_settings.json` when it's edited outside DMS (only on restart), so test settings via the settings page.
 
 API reference lives in the local DMS checkout: `~/extras/dux-shell/quickshell` (`Modules/Plugins/PluginComponent.qml`, `Common/Theme.qml`, `PLUGINS/` examples, and the shared widgets in the `dux-qml-common` submodule under `DCommon/Widgets`). There is also a plugin-dev guide at `~/extras/dux-shell/.agents/skills/dms-plugin-dev/`. Check the real source before using a property or widget you're unsure of.
 

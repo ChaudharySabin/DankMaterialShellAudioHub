@@ -16,7 +16,7 @@ PluginComponent {
     property var hub: ({ "defaultSink": "", "devices": [], "sinks": [], "sources": [] })
     property string lastStatus: ""
     property bool firstPoll: true
-    property var prev: ({})        // mac -> { connected, mode }
+    property var prev: ({})        // mac -> { connected, mode, cardId }
     property var warnedAt: ({})    // mac -> battery threshold already warned about
     property var restoring: ({})   // mac -> true while a restore is pending/running
     property var lastBusyAt: ({})  // mac -> last time an action (mode switch, connect…) was running
@@ -71,6 +71,10 @@ PluginComponent {
     }
 
     function saveLastMode(mac, mode) {
+        // Headset mode isn't worth restoring: WirePlumber's Bluetooth autoswitch puts the
+        // device back on A2DP as soon as nothing is using the mic.
+        if (mode === "call")
+            return;
         const m = Object.assign({}, lastModes());
         if (m[mac] === mode)
             return;
@@ -148,17 +152,23 @@ PluginComponent {
         const next = {};
         (hub.devices || []).forEach(dev => {
             const p = prev[dev.mac] || {};
-            next[dev.mac] = { "connected": dev.connected, "mode": dev.activeMode };
-            if (!dev.connected)
+            // Right after connecting, BlueZ says connected but PipeWire has no card yet.
+            // Count that as not connected, so the card showing up is seen as the reconnect.
+            const ready = dev.connected && dev.cardId >= 0;
+            next[dev.mac] = { "connected": ready, "mode": dev.activeMode, "cardId": dev.cardId };
+            if (!ready)
                 return;
 
-            // Just connected: put it back into the mode it was last used in
-            if (!p.connected && !firstPoll && restoreMode && !recentlyBusy(dev.mac))
+            // Just connected: put it back into the mode it was last used in. Headsets often
+            // reconnect within a few seconds, between two polls, so a new PipeWire card
+            // (new id) counts as a reconnect too.
+            const reconnected = !p.connected || p.cardId !== dev.cardId;
+            if (reconnected && !firstPoll && restoreMode && !recentlyBusy(dev.mac))
                 scheduleRestore(dev.mac);
 
             // Remember the mode once it has been the same for two polls (skips the
             // short-lived profiles a device passes through while switching)
-            if (dev.activeMode && dev.activeMode === p.mode && !restoring[dev.mac] && !recentlyBusy(dev.mac))
+            if (!reconnected && dev.activeMode && dev.activeMode === p.mode && !restoring[dev.mac] && !recentlyBusy(dev.mac))
                 saveLastMode(dev.mac, dev.activeMode);
 
             checkBattery(dev);

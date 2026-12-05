@@ -123,12 +123,13 @@ device_json() {  # MAC NAME SINKS_JSON
     local has_le_audio=false
     grep -qE "Audio Stream Control|0000184e-" <<<"$info" && has_le_audio=true
 
-    local card active="" profiles="[]" sink="" codec=""
+    local card active="" profiles="[]" sink="" codec="" cardid=-1
     card=$(card_of "$mac")
     if [[ "$connected" == true ]]; then
         local cj
         cj=$(cards_json | jq -c --arg c "$card" '[.[] | select(.name == $c)][0] // {}')
         active=$(jq -r '.active_profile // ""' <<<"$cj")
+        cardid=$(jq -r '.index // -1' <<<"$cj")   # new on every reconnect
         profiles=$(jq -c '[.profiles // {} | to_entries[] | select(.value.available != false) | .key]' <<<"$cj")
         local sj
         sj=$(jq -c --arg p "$(sink_prefix_of "$mac")" '[.[] | select(.name | startswith($p))][0] // {}' <<<"$sinks")
@@ -140,7 +141,7 @@ device_json() {  # MAC NAME SINKS_JSON
         --arg mac "$mac" --arg name "$name" --arg icon "$icon" \
         --argjson connected "$connected" --argjson battery "$battery" \
         --argjson bredr "$bredr" --argjson le "$le" --argjson leaudio "$has_le_audio" \
-        --arg active "$active" --argjson profiles "$profiles" --arg sink "$sink" --arg codec "$codec" \
+        --arg active "$active" --argjson profiles "$profiles" --arg sink "$sink" --arg codec "$codec" --argjson cardid "$cardid" \
         --arg control "$(control_of "$name")" --argjson poweroff "$(can_power_off "$name" && echo true || echo false)" '
         def mode_of(p):
             if p | startswith("a2dp") then "hifi"
@@ -151,7 +152,7 @@ device_json() {  # MAC NAME SINKS_JSON
         {
           mac: $mac, name: $name, icon: $icon, connected: $connected, battery: $battery,
           control: $control, activeProfile: $active, activeMode: mode_of($active),
-          profiles: $profiles, sink: $sink, codec: $codec, canPowerOff: $poweroff,
+          profiles: $profiles, sink: $sink, codec: $codec, canPowerOff: $poweroff, cardId: $cardid,
           modes: [
             {id: "hifi",       label: "Hi-Fi",       icon: "high_quality",   le: false, available: $bredr},
             {id: "lowlat",     label: "Low latency", icon: "speed",          le: true,  available: ($le and $leaudio)},

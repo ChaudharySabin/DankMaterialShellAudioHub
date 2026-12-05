@@ -857,10 +857,10 @@ PluginComponent {
                                         id: eqDropdown
                                         readonly property string syncedValue: card.nz && card.nz.eq ? card.nz.eq : ""
                                         onSyncedValueChanged: currentValue = syncedValue
+                                        Component.onCompleted: currentValue = syncedValue   // no change signal for the initial value
                                         anchors.right: parent.right
                                         anchors.verticalCenter: parent.verticalCenter
-                                        showLabel: false
-                                        dropdownWidth: 180
+                                        dropdownWidth: 180   // no text/description: compact, shows the selected preset
                                         enabled: card.idle
                                         options: root.sonyEqPresets.map(p => p.text)
                                         optionValues: root.sonyEqPresets.map(p => p.id)
