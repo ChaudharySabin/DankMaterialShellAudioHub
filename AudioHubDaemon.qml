@@ -7,7 +7,16 @@ import qs.Modules.Plugins
 import "AudioHub.js" as Hub
 
 // Runs once (bar widgets are created per bar/screen). Owns everything that must
-// not happen several times: IPC, low-battery toasts, remembering/restoring modes.
+// not happen several times: polling, IPC, low-battery toasts, remembering/restoring modes.
+//
+// It is the only thing that polls the backend. Results are shared with the widgets
+// through PluginService global vars:
+//   "hub"         parsed status JSON           (daemon -> widgets)
+//   "noise"       mac -> noise-get result      (daemon -> widgets; widgets write optimistic values)
+//   "kick"        "refresh status now"         (widgets -> daemon)
+//   "noiseKick"   "refresh noise now" ({mac} or all)  (widgets -> daemon)
+//   "openPopouts" number of open popouts: poll faster while > 0
+//   "busy"        mac -> running action label  (everyone)
 PluginComponent {
     id: root
 
@@ -31,18 +40,33 @@ PluginComponent {
     Connections {
         target: PluginService
         function onGlobalVarChanged(pluginId, varName) {
-            if (pluginId !== "audioHub" || varName !== "busy")
+            if (pluginId !== "audioHub")
                 return;
-            // Stamp devices that are busy now and those that just stopped being busy
-            const busy = PluginService.getGlobalVar("audioHub", "busy", {});
-            const t = Object.assign({}, root.lastBusyAt);
-            const now = Date.now();
-            Object.keys(busy).concat(root.prevBusy).forEach(mac => t[mac] = now);
-            root.prevBusy = Object.keys(busy);
-            root.lastBusyAt = t;
+            if (varName === "kick") {
+                root.refresh();
+            } else if (varName === "noiseKick") {
+                const k = PluginService.getGlobalVar("audioHub", "noiseKick", {});
+                if (k && k.mac)
+                    root.refreshNoise(k.mac);
+                else
+                    root.refreshAllNoise();
+            } else if (varName === "openPopouts") {
+                root.fast = PluginService.getGlobalVar("audioHub", "openPopouts", 0) > 0;
+            } else if (varName === "busy") {
+                // Stamp devices that are busy now and those that just stopped being busy
+                const busy = PluginService.getGlobalVar("audioHub", "busy", {});
+                const t = Object.assign({}, root.lastBusyAt);
+                const now = Date.now();
+                Object.keys(busy).concat(root.prevBusy).forEach(mac => t[mac] = now);
+                root.prevBusy = Object.keys(busy);
+                root.lastBusyAt = t;
+                root.anyBusy = Object.keys(busy).length > 0;
+            }
         }
     }
     property var prevBusy: []
+    property bool fast: false      // a popout is open
+    property bool anyBusy: false   // an action is running
 
     readonly property string favoriteMac: pluginData.favoriteMac || ""
     readonly property var leDisabled: pluginData.leDisabled || []
@@ -53,8 +77,7 @@ PluginComponent {
     // ------------------------------------------------------------ shared state
 
     function kick() {
-        // Tells every bar widget to refresh now instead of at its next poll
-        PluginService.setGlobalVar("audioHub", "kick", Date.now());
+        refresh();
     }
 
     function setBusy(mac, label) {
@@ -99,7 +122,6 @@ PluginComponent {
             if (code !== 0)
                 ToastService.showError(I18n.trFor("audioHub", "Audio Hub"), out || label);
             refresh();
-            kick();
             if (after)
                 after(code === 0, out);
         }, 60000);
@@ -117,17 +139,56 @@ PluginComponent {
                     console.warn("audioHub daemon: bad status JSON", e);
                     return;
                 }
+                PluginService.setGlobalVar("audioHub", "hub", hub);   // widgets only update on change
             }
             processStatus();    // every poll: "same mode twice" needs unchanged polls too
         }, 15000);
     }
 
+    // Status is cheap (one D-Bus call + pactl), but there's no need to rush when nobody looks
     Timer {
-        interval: 6000
+        interval: root.fast || root.anyBusy ? 2000 : 6000
         running: true
         repeat: true
         triggeredOnStart: true
         onTriggered: root.refresh()
+    }
+
+    // Noise state is read over the headset's control channel: poll it gently, and
+    // right away when a popout opens, a device connects or something changed it
+    Timer {
+        interval: 30000
+        running: Hub.connectedDevices(root.hub).some(d => d.control !== "none")
+        repeat: true
+        triggeredOnStart: true
+        onTriggered: root.refreshAllNoise()
+    }
+    onFastChanged: if (fast) {
+        refresh();
+        refreshAllNoise();
+    }
+
+    function refreshNoise(mac) {
+        run("noise." + mac, ["noise-get", mac], (out, code) => {
+            let n;
+            try {
+                n = JSON.parse(out);
+            } catch (e) {
+                return;
+            }
+            const all = Object.assign({}, PluginService.getGlobalVar("audioHub", "noise", {}));
+            if (JSON.stringify(all[mac]) === JSON.stringify(n))
+                return;
+            all[mac] = n;
+            PluginService.setGlobalVar("audioHub", "noise", all);
+        }, 25000);
+    }
+
+    function refreshAllNoise() {
+        Hub.connectedDevices(hub).forEach(d => {
+            if (d.control !== "none")
+                refreshNoise(d.mac);
+        });
     }
 
     Component {
@@ -165,6 +226,8 @@ PluginComponent {
             const reconnected = !p.connected || p.cardId !== dev.cardId;
             if (reconnected && !firstPoll && restoreMode && !recentlyBusy(dev.mac))
                 scheduleRestore(dev.mac);
+            if (reconnected && !firstPoll && dev.control !== "none")
+                later(3000, () => refreshNoise(dev.mac));
 
             // Remember the mode once it has been the same for two polls (skips the
             // short-lived profiles a device passes through while switching)
@@ -289,7 +352,7 @@ PluginComponent {
             if (!dev)
                 return "no such device: " + device;
             if (dev.connected && dev.sink) {
-                root.run("sink", ["set-sink", dev.sink], () => root.kick(), 10000);
+                root.run("sink", ["set-sink", dev.sink], () => root.refresh(), 10000);
                 return "switched to " + dev.name;
             }
             root.act(dev.mac, I18n.trFor("audioHub", "Connecting…"), root.connectArgs(dev));
@@ -329,10 +392,7 @@ PluginComponent {
             }
             if (!sink)
                 return "no such output: " + device;
-            root.run("sink", ["set-sink", sink.name], () => {
-                root.refresh();
-                root.kick();
-            }, 10000);
+            root.run("sink", ["set-sink", sink.name], () => root.refresh(), 10000);
             return "output: " + sink.description;
         }
 
@@ -350,7 +410,7 @@ PluginComponent {
             const dev = Hub.activeDevice(root.hub);
             if (!dev || dev.control === "none")
                 return "no device with noise control";
-            const apply = m => root.act(dev.mac, m + "…", ["noise-set", dev.mac, m], () => PluginService.setGlobalVar("audioHub", "noiseKick", Date.now()));
+            const apply = m => root.act(dev.mac, m + "…", ["noise-set", dev.mac, m], () => root.refreshNoise(dev.mac));
             if (mode === "cycle") {
                 root.run("noise." + dev.mac, ["noise-get", dev.mac], out => {
                     let cur = "";

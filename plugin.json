@@ -12,7 +12,7 @@
     },
     "settings": "./AudioHubSettings.qml",
     "icon": "headphones",
-    "requires_dms": ">=2.0.0",
+    "requires_dms": ">=2.1.0",
     "dependencies": ["bluez-utils", "pipewire-pulse", "jq"],
     "permissions": ["settings_read", "settings_write", "process"]
 }

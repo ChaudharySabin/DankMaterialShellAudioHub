@@ -17,11 +17,12 @@ PluginComponent {
 
     readonly property string backend: decodeURIComponent(Qt.resolvedUrl("bin/audio-hub").toString().replace("file://", ""))
 
+    // Both come from the daemon (AudioHubDaemon.qml), which is the only thing that polls.
+    // They're assigned only when the daemon publishes a change, so Repeaters don't rebuild.
     property var hub: ({ "defaultSink": "", "defaultSource": "", "devices": [], "sinks": [], "sources": [] })
-    property string lastStatus: ""
     property var noise: ({})     // mac -> { mode, level, eq?, batteries? }
     property var dsee: ({})      // mac -> on|off|auto (sonyctl can't read it back, so it's the last value set here)
-    property bool popoutOpen: false
+    readonly property bool popoutOpen: interactionActive   // popout (or attached panel) showing
     property real now: Date.now()
 
     // mac -> { label, slowLabel, since } — shared through PluginService so every bar
@@ -140,8 +141,15 @@ PluginComponent {
         PluginService.setGlobalVar("audioHub", "busy", b);
     }
 
+    // Ask the daemon to poll now; every widget gets the result
     function kick() {
         PluginService.setGlobalVar("audioHub", "kick", Date.now());
+    }
+
+    function setNoiseState(mac, values) {   // optimistic update, shared with the other bars
+        const all = Object.assign({}, PluginService.getGlobalVar("audioHub", "noise", {}));
+        all[mac] = Object.assign({}, all[mac] || {}, values);
+        PluginService.setGlobalVar("audioHub", "noise", all);
     }
 
     // ------------------------------------------------------------ backend calls
@@ -154,37 +162,15 @@ PluginComponent {
     }
 
     function refresh() {
-        run("status", ["status"], (out, code) => {
-            if (code !== 0) {
-                console.warn("audioHub: status failed:", out);
-                return;
-            }
-            if (out === lastStatus)
-                return;     // unchanged: don't rebuild the popout lists
-            try {
-                hub = JSON.parse(out);
-                lastStatus = out;
-            } catch (e) {
-                console.warn("audioHub: bad status JSON", e);
-            }
-        }, 15000);
+        kick();
     }
 
     function refreshNoise(mac) {
-        run("noise." + mac, ["noise-get", mac], (out, code) => {
-            try {
-                const n = Object.assign({}, noise);
-                n[mac] = JSON.parse(out);
-                noise = n;
-            } catch (e) {}
-        }, 25000);
+        PluginService.setGlobalVar("audioHub", "noiseKick", { "mac": mac, "t": Date.now() });
     }
 
     function refreshAllNoise() {
-        connectedDevices.forEach(d => {
-            if (d.control !== "none")
-                refreshNoise(d.mac);
-        });
+        PluginService.setGlobalVar("audioHub", "noiseKick", { "t": Date.now() });
     }
 
     // Runs an action for a device, shows progress on its card and refreshes afterwards
@@ -194,7 +180,6 @@ PluginComponent {
             setBusy(mac, "");
             if (code !== 0)
                 ToastService.showError(I18n.trFor("audioHub", "Audio Hub"), out || label);
-            refresh();
             kick();
             if (after)
                 after(code === 0);
@@ -236,12 +221,10 @@ PluginComponent {
 
     function setNoise(dev, mode, level) {
         // Optimistic update so the buttons react immediately
-        const n = Object.assign({}, noise);
-        n[dev.mac] = Object.assign({}, noise[dev.mac] || {}, {
+        setNoiseState(dev.mac, {
             "mode": mode,
             "level": level !== undefined ? level : ((noise[dev.mac] || {}).level || 0)
         });
-        noise = n;
         const args = ["noise-set", dev.mac, mode];
         if (level !== undefined)
             args.push(String(level));
@@ -256,9 +239,7 @@ PluginComponent {
     }
 
     function setSonyEq(dev, preset) {
-        const n = Object.assign({}, noise);
-        n[dev.mac] = Object.assign({}, noise[dev.mac] || {}, { "eq": preset });
-        noise = n;
+        setNoiseState(dev.mac, { "eq": preset });
         act(dev.mac, I18n.trFor("audioHub", "Equalizer…"), ["sony-eq", dev.mac, preset], () => refreshNoise(dev.mac));
     }
 
@@ -271,10 +252,7 @@ PluginComponent {
     }
 
     function setSink(name) {
-        run("sink", ["set-sink", name], () => {
-            refresh();
-            kick();
-        }, 10000);
+        run("sink", ["set-sink", name], () => kick(), 10000);
     }
 
     function setSource(name) {
@@ -301,26 +279,22 @@ PluginComponent {
             setSink(dev.sink);
     }
 
-    // ------------------------------------------------------------ polling
+    // ------------------------------------------------------------ shared state
 
-    Component.onCompleted: dsee = PluginService.loadPluginState("audioHub", "dsee", {}) || {}
-
-    Timer {
-        interval: root.popoutOpen ? 3000 : 8000
-        running: root.surfaceLive || root.popoutOpen
-        repeat: true
-        triggeredOnStart: true
-        onTriggered: root.refresh()
+    Component.onCompleted: {
+        dsee = PluginService.loadPluginState("audioHub", "dsee", {}) || {};
+        hub = PluginService.getGlobalVar("audioHub", "hub", hub);
+        noise = PluginService.getGlobalVar("audioHub", "noise", {});
     }
 
-    // Noise state is read over the headphones' control channel, so poll it gently
-    Timer {
-        interval: 30000
-        running: (root.surfaceLive || root.popoutOpen) && root.connectedDevices.length > 0
-        repeat: true
-        triggeredOnStart: true
-        onTriggered: root.refreshAllNoise()
+    // Counts open popouts across bars so the daemon polls faster while one is open
+    // (it also refreshes status and noise right away when the count leaves 0)
+    function popoutOpened(open) {
+        const n = PluginService.getGlobalVar("audioHub", "openPopouts", 0) + (open ? 1 : -1);
+        PluginService.setGlobalVar("audioHub", "openPopouts", Math.max(0, n));
     }
+    onPopoutOpenChanged: popoutOpened(popoutOpen)
+    Component.onDestruction: if (popoutOpen) popoutOpened(false)
 
     // Ticks the "Switching… 5s" counters while something is busy
     Timer {
@@ -331,41 +305,38 @@ PluginComponent {
         onRunningChanged: root.now = Date.now()
     }
 
-    // The daemon (IPC, mode restore) and other bar instances poke us after they change something
+    // The daemon publishes status and noise; take them only when they change
     Connections {
         target: PluginService
         function onGlobalVarChanged(pluginId, varName) {
             if (pluginId !== "audioHub")
                 return;
-            if (varName === "kick")
-                root.refresh();
-            else if (varName === "noiseKick")
-                root.refreshAllNoise();
+            if (varName === "hub")
+                root.hub = PluginService.getGlobalVar("audioHub", "hub", root.hub);
+            else if (varName === "noise")
+                root.noise = PluginService.getGlobalVar("audioHub", "noise", {});
         }
     }
 
     // ------------------------------------------------------------ bar pill
     //   click:        open the popout, or toggle the favourite device (settings)
-    //   middle-click: the other one of those two
+    //   middle-click: connect the favourite (never disconnects: BlueZ reconnects LE-paired
+    //                 devices straight away, so a disconnect wouldn't stick anyway)
     //   right-click:  cycle ANC / Ambient / Off on the active device
     //   scroll:       switch output
 
-    property bool forcePopout: false
-
-    function openHubPopout() {
-        forcePopout = true;
-        triggerPopout();
-        forcePopout = false;
-    }
-
-    pillClickAction: root.clickFavorite && !root.forcePopout ? (() => root.toggleDevice(root.favoriteDevice)) : null
+    pillClickAction: root.clickFavorite ? (() => root.toggleDevice(root.favoriteDevice)) : null
     pillRightClickAction: () => root.cycleNoise()
 
+    // Connects the favourite; if it's already connected, makes it the output
     function middleClick() {
-        if (root.clickFavorite)
-            root.openHubPopout();
-        else
-            root.toggleDevice(root.favoriteDevice);
+        const dev = root.favoriteDevice;
+        if (!dev || busy[dev.mac])
+            return;
+        if (!dev.connected)
+            connectDevice(dev);
+        else if (dev.sink && dev.sink !== hub.defaultSink)
+            setSink(dev.sink);
     }
 
     property real wheelAccum: 0
@@ -597,12 +568,6 @@ PluginComponent {
             detailsText: root.activeDevice ? root.activeDevice.name + (root.activeDevice.activeMode ? " · " + root.modeLabels[root.activeDevice.activeMode] : "") : (root.defaultSinkInfo ? root.defaultSinkInfo.description : "")
             showCloseButton: true
 
-            Component.onCompleted: {
-                root.popoutOpen = true;
-                root.refresh();
-                root.refreshAllNoise();
-            }
-            Component.onDestruction: root.popoutOpen = false
 
             DFlickable {
                 width: parent.width

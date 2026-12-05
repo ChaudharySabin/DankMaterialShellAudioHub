@@ -98,97 +98,92 @@ make_default() {  # MAC [mic]
 }
 
 # ---------------------------------------------------------------- status
+#
+# One D-Bus call for every Bluetooth device and one pactl call per object type:
+# the widget polls this, so it must stay cheap. (bluetoothctl registers itself with
+# bluetoothd on every start, which floods btmon and costs ~30ms per call.)
 
-device_json() {  # MAC NAME SINKS_JSON
-    local mac="$1" name="$2" sinks="$3" info
-    info=$(bluetoothctl info "$mac" 2>/dev/null) || return 0
+bluez_objects() {
+    busctl --system --json=short call org.bluez / org.freedesktop.DBus.ObjectManager GetManagedObjects 2>/dev/null \
+        | jq -c '.data[0] // {}' 2>/dev/null || echo '{}'
+}
 
-    # Only audio devices: classic Audio Sink or LE Audio Stream Control
-    grep -qE "Audio Sink|Audio Stream Control|0000110b-|0000184e-" <<<"$info" || return 0
-
-    local connected=false battery=-1 bredr le icon
-    grep -q "^\s*Connected: yes" <<<"$info" && connected=true
-    battery=$(sed -nE 's/^\s*Battery Percentage: .*\(([0-9]+)\).*/\1/p' <<<"$info" | head -1)
-    [[ -n "$battery" ]] || battery=-1
-    icon=$(sed -nE 's/^\s*Icon: (.*)/\1/p' <<<"$info" | head -1)
-
-    # Dual-mode devices report BREDR./LE. lines; single-mode ones don't.
-    if grep -q "BREDR.Paired" <<<"$info"; then
-        bredr=$(grep -q "BREDR.Paired: yes" <<<"$info" && echo true || echo false)
-        le=$(grep -q "LE.Paired: yes" <<<"$info" && echo true || echo false)
-    else
-        bredr=$(grep -q "0000110b-\|Audio Sink" <<<"$info" && echo true || echo false)
-        le=$(grep -q "0000184e-\|Audio Stream Control" <<<"$info" && echo true || echo false)
-    fi
-    local has_le_audio=false
-    grep -qE "Audio Stream Control|0000184e-" <<<"$info" && has_le_audio=true
-
-    local card active="" profiles="[]" sink="" codec="" cardid=-1
-    card=$(card_of "$mac")
-    if [[ "$connected" == true ]]; then
-        local cj
-        cj=$(cards_json | jq -c --arg c "$card" '[.[] | select(.name == $c)][0] // {}')
-        active=$(jq -r '.active_profile // ""' <<<"$cj")
-        cardid=$(jq -r '.index // -1' <<<"$cj")   # new on every reconnect
-        profiles=$(jq -c '[.profiles // {} | to_entries[] | select(.value.available != false) | .key]' <<<"$cj")
-        local sj
-        sj=$(jq -c --arg p "$(sink_prefix_of "$mac")" '[.[] | select(.name | startswith($p))][0] // {}' <<<"$sinks")
-        sink=$(jq -r '.name // ""' <<<"$sj")
-        codec=$(jq -r '.properties["api.bluez5.codec"] // ""' <<<"$sj")
-    fi
+cmd_status() {
+    local default_sink default_source sinks_raw sources_raw cards_raw objects power_ok=false
+    default_sink=$(pactl get-default-sink 2>/dev/null || true)
+    default_source=$(pactl get-default-source 2>/dev/null || true)
+    sinks_raw=$(sinks_json)
+    sources_raw=$(sources_json)
+    cards_raw=$(cards_json)
+    objects=$(bluez_objects)
+    need python3 && [[ -x "$SONY_POWER_OFF" ]] && power_ok=true
 
     jq -nc \
-        --arg mac "$mac" --arg name "$name" --arg icon "$icon" \
-        --argjson connected "$connected" --argjson battery "$battery" \
-        --argjson bredr "$bredr" --argjson le "$le" --argjson leaudio "$has_le_audio" \
-        --arg active "$active" --argjson profiles "$profiles" --arg sink "$sink" --arg codec "$codec" --argjson cardid "$cardid" \
-        --arg control "$(control_of "$name")" --argjson poweroff "$(can_power_off "$name" && echo true || echo false)" '
+        --argjson objects "$objects" --argjson cards "$cards_raw" \
+        --argjson sinks "$sinks_raw" --argjson sources "$sources_raw" \
+        --arg def "$default_sink" --arg defsrc "$default_source" --argjson powerok "$power_ok" '
+        def uuid_has($u): any(.[]; startswith($u));
         def mode_of(p):
             if p | startswith("a2dp") then "hifi"
             elif p == "bap-duplex" then "lowlat_mic"
             elif p | startswith("bap") then "lowlat"
             elif (p | startswith("headset")) or (p | startswith("handsfree")) then "call"
             else "" end;
-        {
-          mac: $mac, name: $name, icon: $icon, connected: $connected, battery: $battery,
-          control: $control, activeProfile: $active, activeMode: mode_of($active),
-          profiles: $profiles, sink: $sink, codec: $codec, canPowerOff: $poweroff, cardId: $cardid,
-          modes: [
-            {id: "hifi",       label: "Hi-Fi",       icon: "high_quality",   le: false, available: $bredr},
-            {id: "lowlat",     label: "Low latency", icon: "speed",          le: true,  available: ($le and $leaudio)},
-            {id: "lowlat_mic", label: "Game + mic",  icon: "sports_esports", le: true,  available: ($le and $leaudio)},
-            {id: "call",       label: "Headset",     icon: "call",           le: false, available: $bredr}
-          ] | map(select(.available) | del(.available))
-        }'
-}
+        # Same rules as control_of() in bash: which tool controls noise for this name
+        def control_of(n):
+            (n | ascii_downcase) as $n
+            | if ($n | test("wh-1000|wf-1000|linkbuds|ult wear|wh-ch|wf-c|sony")) then "sony"
+              elif ($n | test("galaxy buds|buds2|buds 2|buds pro|buds live|buds\\+|buds fe|buds3|buds 3")) then "galaxy"
+              else "none" end;
 
-cmd_status() {
-    local default_sink default_source devices="" mac name sinks_raw
-    default_sink=$(pactl get-default-sink 2>/dev/null || true)
-    default_source=$(pactl get-default-source 2>/dev/null || true)
-    sinks_raw=$(sinks_json)
-
-    while read -r _ mac name; do
-        [[ "$mac" =~ ^([0-9A-F]{2}:){5}[0-9A-F]{2}$ ]] || continue
-        devices+="$(device_json "$mac" "$name" "$sinks_raw")"$'\n'
-    done < <(bluetoothctl devices Paired 2>/dev/null)
-
-    local devs_json sinks sources
-    devs_json=$(printf '%s' "$devices" | jq -sc '.')
-    sinks=$(jq -c --arg d "$default_sink" '[.[] | {
-        name, description: (.description // .name),
-        bluetooth: (.name | startswith("bluez_output")),
-        isDefault: (.name == $d), mute: (.mute // false),
-        volume: ([.volume // {} | to_entries[] | .value.value_percent // "0%" | rtrimstr("%") | tonumber] | if length > 0 then (add / length | round) else 0 end)}]' <<<"$sinks_raw")
-    sources=$(sources_json | jq -c --arg d "$default_source" '[.[]
-        | select(.name | endswith(".monitor") | not)
-        | {name, description: (.description // .name),
-           bluetooth: (.name | startswith("bluez_input")),
-           isDefault: (.name == $d), mute: (.mute // false)}]')
-
-    jq -nc --argjson devices "$devs_json" --argjson sinks "$sinks" --argjson sources "$sources" \
-        --arg def "$default_sink" --arg defsrc "$default_source" \
-        '{defaultSink: $def, defaultSource: $defsrc, devices: $devices, sinks: $sinks, sources: $sources}'
+        [ $objects | to_entries[]
+          | .value as $o
+          | ($o["org.bluez.Device1"] // null) as $d
+          | select($d != null and ($d.Paired.data // false))
+          | ($d.UUIDs.data // [] | map(ascii_downcase)) as $uuids
+          | select($uuids | (uuid_has("0000110b-") or uuid_has("0000184e-")))   # audio sinks only
+          | ($d.Address.data) as $mac
+          | ($d.Alias.data // $d.Name.data // $mac) as $name
+          | ($d.Connected.data // false) as $connected
+          # Dual-mode devices have per-bearer objects; single-mode ones fall back to their UUIDs
+          | (if $o["org.bluez.Bearer.BREDR1"] or $o["org.bluez.Bearer.LE1"]
+             then [($o["org.bluez.Bearer.BREDR1"].Paired.data // false), ($o["org.bluez.Bearer.LE1"].Paired.data // false)]
+             else [($uuids | uuid_has("0000110b-")), ($uuids | uuid_has("0000184e-"))] end) as [$bredr, $le]
+          | ($uuids | uuid_has("0000184e-")) as $leaudio
+          | ("bluez_card." + ($mac | gsub(":"; "_"))) as $cardname
+          | ("bluez_output." + ($mac | gsub(":"; "_"))) as $sinkprefix
+          | (if $connected then ([$cards[] | select(.name == $cardname)][0] // {}) else {} end) as $card
+          | (if $connected then ([$sinks[] | select(.name | startswith($sinkprefix))][0] // {}) else {} end) as $sink
+          | ($card.active_profile // "") as $active
+          | control_of($name) as $control
+          | {
+              mac: $mac, name: $name, icon: ($d.Icon.data // ""), connected: $connected,
+              battery: ($o["org.bluez.Battery1"].Percentage.data // -1),
+              control: $control, activeProfile: $active, activeMode: mode_of($active),
+              profiles: [$card.profiles // {} | to_entries[] | select(.value.available != false) | .key],
+              sink: ($sink.name // ""), codec: ($sink.properties["api.bluez5.codec"] // ""),
+              canPowerOff: ($control == "sony" and $powerok), cardId: ($card.index // -1),
+              modes: [
+                {id: "hifi",       label: "Hi-Fi",       icon: "high_quality",   le: false, available: $bredr},
+                {id: "lowlat",     label: "Low latency", icon: "speed",          le: true,  available: ($le and $leaudio)},
+                {id: "lowlat_mic", label: "Game + mic",  icon: "sports_esports", le: true,  available: ($le and $leaudio)},
+                {id: "call",       label: "Headset",     icon: "call",           le: false, available: $bredr}
+              ] | map(select(.available) | del(.available))
+            }
+        ] | sort_by([(.connected | not), (.name | ascii_downcase)]) as $devices   # connected first
+        | {
+            defaultSink: $def, defaultSource: $defsrc, devices: $devices,
+            sinks: [$sinks[] | {
+                name, description: (.description // .name),
+                bluetooth: (.name | startswith("bluez_output")),
+                isDefault: (.name == $def), mute: (.mute // false),
+                volume: ([.volume // {} | to_entries[] | .value.value_percent // "0%" | rtrimstr("%") | tonumber]
+                         | if length > 0 then (add / length | round) else 0 end)}],
+            sources: [$sources[] | select(.name | endswith(".monitor") | not) | {
+                name, description: (.description // .name),
+                bluetooth: (.name | startswith("bluez_input")),
+                isDefault: (.name == $defsrc), mute: (.mute // false)}]
+          }'
 }
 
 # ---------------------------------------------------------------- actions
@@ -325,7 +320,9 @@ cmd_set_mode() {
 name_of() { bluetoothctl info "$1" 2>/dev/null | sed -nE 's/^\s*Name: (.*)/\1/p' | head -1; }
 
 noise_json() {  # mode [level] [extra-json]
-    jq -nc --arg m "$1" --argjson l "${2:-0}" --argjson x "${3:-\{\}}" '{mode: $m, level: $l} + $x'
+    local x="${3:-}"
+    [[ -n "$x" ]] || x='{}'
+    jq -nc --arg m "$1" --argjson l "${2:-0}" --argjson x "$x" '{mode: $m, level: $l} + $x'
 }
 
 cmd_noise_get() {
@@ -334,6 +331,7 @@ cmd_noise_get() {
     case "$ctl" in
         sony)
             need sonyctl || { noise_json unsupported; return; }
+            sonyd_up || { noise_json unknown; return; }
             out=$(timeout 10 sonyctl info 2>/dev/null) || { noise_json unknown; return; }
             eq=$(timeout 10 sonyctl eq get 2>/dev/null | sed -nE 's/^Preset: (.*)/\1/p' | head -1)
             eq="${eq,,}"; eq="${eq// /-}"
@@ -392,18 +390,31 @@ cmd_noise_set() {
 # sonyctl talks to the sonyd daemon. After many Bluetooth reconnects (e.g. mode
 # switches) sonyd can keep a dead control channel and every command times out
 # waiting for an ACK; restarting it once fixes that.
+#
+# Careful: when sonyd isn't running, sonyctl opens the headset's control channel
+# itself ("direct session"), which then blocks sonyd from connecting. So never call
+# sonyctl while the sonyd service is installed but not running (e.g. restarting).
+sonyd_managed() { need systemctl && systemctl --user cat sonyd >/dev/null 2>&1; }
+SONYD_SOCKET="${XDG_RUNTIME_DIR:-/run/user/$UID}/sony-device-center.sock"
+sonyd_up() { ! sonyd_managed || { systemctl --user is-active --quiet sonyd && [[ -S "$SONYD_SOCKET" ]]; }; }
+# Ready = sonyd has the headset's control channel (status answers before that; battery doesn't)
+sony_ready() { sonyd_up && timeout 3 sonyctl battery 2>/dev/null | grep -q "^Battery:"; }
+
 sony() {  # sonyctl args...
     local out rc
+    sonyd_up || { echo "sonyd is not running"; return 1; }
     out=$(timeout 15 sonyctl "$@" 2>&1); rc=$?
-    if (( rc != 0 )) && grep -q "Timeout waiting for ACK" <<<"$out" && need systemctl; then
+    if (( rc != 0 )) && grep -qE "Timeout waiting for (ACK|response)|Transport disconnected" <<<"$out" && sonyd_managed; then
         systemctl --user restart sonyd >/dev/null 2>&1
-        wait_for 15 sony_ready
-        out=$(timeout 15 sonyctl "$@" 2>&1); rc=$?
+        if wait_for 20 sony_ready; then
+            out=$(timeout 15 sonyctl "$@" 2>&1); rc=$?
+        else
+            out="The headset's control channel didn't come back after restarting sonyd"; rc=1
+        fi
     fi
     echo "$out"
     return "$rc"
 }
-sony_ready() { timeout 3 sonyctl status 2>/dev/null | grep -q "^model="; }
 
 need_sony() {
     [[ "$(control_of "$(name_of "$1")")" == sony ]] || die "not a Sony device"

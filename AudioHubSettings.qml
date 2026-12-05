@@ -57,7 +57,7 @@ PluginSettings {
     SelectionSetting {
         settingKey: "favoriteMac"
         label: I18n.trFor("audioHub", "Favourite device")
-        description: I18n.trFor("audioHub", "Toggled by one click (below), middle-click, or the toggleFavorite keybind. You can also star it in the popout.")
+        description: I18n.trFor("audioHub", "Middle-click connects it (or makes it the output). One click toggles it if chosen below; the toggleFavorite keybind too. You can also star it in the popout.")
         options: [{ "label": I18n.trFor("audioHub", "None"), "value": "" }].concat(root.devices.map(d => ({ "label": d.name, "value": d.mac })))
         defaultValue: ""
     }
@@ -65,7 +65,7 @@ PluginSettings {
     SelectionSetting {
         settingKey: "clickAction"
         label: I18n.trFor("audioHub", "Left click")
-        description: I18n.trFor("audioHub", "Middle-click does the other one. Right-click cycles noise control, scrolling switches output.")
+        description: I18n.trFor("audioHub", "Right-click cycles noise control, scrolling switches output. With the favourite option, open the popout from the Control Center tile or with: dms ipc call widget toggle audioHub")
         options: [
             { "label": I18n.trFor("audioHub", "Open popout"), "value": "popout" },
             { "label": I18n.trFor("audioHub", "Connect / disconnect favourite"), "value": "favorite" }

@@ -1,44 +1,61 @@
 # Audio Hub — DMS plugin
 
-Bar widget, popout, settings page and keybinds for Bluetooth audio on DankMaterialShell (DMS 2.x).
+Bar widget, popout, settings page and keybinds for Bluetooth audio on DankMaterialShell (DMS 2.1+).
 
-## Features
+## What works with what
 
-**Devices and outputs**
-- switch outputs (any PipeWire sink: Bluetooth, HDMI, speakers) and the input (microphone), with mute
-- connect / disconnect paired Bluetooth audio devices; a volume slider per connected device
-- **favourite device**: star it in the popout, then toggle it with one click, middle-click or a keybind
-- shows battery and codec (LDAC, AAC, LC3…)
-- **turn off** Sony headsets from the popout or a keybind
+### Any Bluetooth headset or speaker
+- switch outputs (any PipeWire sink: Bluetooth, HDMI, speakers) and the input, with mute
+- connect / disconnect paired Bluetooth audio devices; volume slider per device
+- **favourite device**: star it in the popout, middle-click the bar icon to connect it
+- **Hi-Fi** (A2DP, prefers LDAC) and **Headset** (HFP, prefers mSBC) modes
+- battery and codec (LDAC, AAC, SBC, LC3…) where the device reports them
+- remembers each device's last mode and switches back to it when it reconnects
+- low battery toast at a level you choose, and again at 5%
+- keybinds for all of the above
 
-**Modes**
-- **Hi-Fi** (A2DP, prefers LDAC), **Low latency** (LE Audio `bap-sink`), **Game + mic**
-  (LE Audio `bap-duplex`), **Headset** (HFP, prefers mSBC)
-- switching between Classic and LE asks the device for the other link first, so it usually
-  takes 2–5 s instead of a full reconnect; the card shows progress while it runs
-- **remembers the last mode** per device and switches back to it when the device reconnects
-  (not Headset: WirePlumber switches that back to A2DP whenever nothing uses the mic)
-- LE Audio can be turned off per device (Settings), for devices whose LE pairing is broken
+### LE Audio headsets (extra modes)
+- **Low latency** (LE Audio `bap-sink`) and **Game + mic** (`bap-duplex`)
+- Needs: an LE Audio headset, an adapter that supports it, BlueZ with LE Audio enabled
+  (`Experimental = true` and `KernelExperimental = true` in `/etc/bluetooth/main.conf`),
+  and the device paired over LE (see below). Without that these modes just don't appear.
+- Switching between Classic and LE asks the device for the other link first, so it usually takes
+  2–5 s; the card shows progress while it runs.
+- LE Audio can be turned off per device in Settings (for devices whose LE pairing is broken).
 
-**Noise control and sound**
-- **ANC / Ambient (with level) / Off**
-  - Sony (WH-/WF-1000XM…) via `sonyctl` from `sony-device-center`, plus **EQ presets** and **DSEE**
-  - Galaxy Buds via `earbuds` (also left / right / case battery). Note: `earbuds` 0.1.9 does not
-    support the Buds2 Pro (it crashes), so for those only connect, modes and battery work.
-- low battery toast at a chosen level and again at 5%
+### Sony headsets (WH-/WF-1000XM…, LinkBuds, ULT Wear, WH-CH…)
+Needs [`sony-device-center`](https://github.com/marconvcm/sony-device-center) (`sonyctl` + the `sonyd` daemon).
+- **ANC / Ambient (with level) / Off**, **EQ presets**, **DSEE**
+- **Turn off** from the popout or a keybind (`bin/sony-power-off`, protocol from Gadgetbridge).
+  Tested on the WH-1000XM6; other models using Sony's newer protocol should work but are untested.
+- `sonyctl` can't pick a device, so with two Sony devices connected at once the controls act on
+  whichever one `sonyd` is talking to.
+- The EQ preset list is the WH-1000XM6's; other models may not have all of them.
 
-## Bar pill
+### Samsung Galaxy Buds — limited
+Noise control and left / right / case battery use the `earbuds` CLI, which was written for the
+**older models** (Buds, Buds+, Buds Live).
+- **Galaxy Buds2 Pro: does not work.** Tested with `earbuds` 0.1.9: it misreads them as Buds Live
+  and crashes. Newer models are probably the same.
+- Without it, Galaxy Buds still get everything in "Any Bluetooth headset" above; the noise
+  buttons just stay empty.
+
+Device type is detected from the name, so a renamed device loses its brand-specific controls
+(everything else keeps working).
+
+## Bar icon
 
 | Input | Action |
 |---|---|
-| Left click | open the popout, or toggle the favourite (Settings → Left click) |
-| Middle click | the other of the two |
+| Left click | open the popout, or connect / disconnect the favourite (Settings → Left click) |
+| Middle click | connect the favourite, or make it the output if it's already connected |
 | Right click | cycle ANC → Ambient → Off on the active device |
 | Scroll | next / previous output |
 
-## Keybinds
+With left click set to the favourite, open the popout from the Control Center tile or with
+`dms ipc call widget toggle audioHub`.
 
-Everything goes through DMS IPC, so it works from niri binds:
+## Keybinds
 
 ```bash
 dms ipc call audioHub toggleFavorite
@@ -52,6 +69,8 @@ dms ipc call audioHub noise anc|ambient|off|cycle         # active device
 dms ipc call audioHub status
 ```
 
+niri example:
+
 ```kdl
 Mod+F1 { spawn "dms" "ipc" "call" "audioHub" "toggleFavorite"; }
 Mod+F2 { spawn "dms" "ipc" "call" "audioHub" "output" "next"; }
@@ -60,47 +79,75 @@ Mod+F3 { spawn "dms" "ipc" "call" "audioHub" "noise" "cycle"; }
 
 ## Install
 
-```bash
-# dependencies
-sudo pacman -S --needed jq bluez-utils python
-paru -S sony-device-center      # Sony noise control, EQ, DSEE
-paru -S earbuds                 # Galaxy Buds noise control (optional)
-systemctl --user enable --now sonyd   # keeps sonyctl fast
+Requirements (any distro): DMS 2.1+, PipeWire with its PulseAudio server (`pactl`), WirePlumber,
+BlueZ (`bluetoothctl`), systemd (`busctl`), `jq`. Optional: `python3` (Sony power off),
+`sony-device-center`, `earbuds`.
 
-# link the plugin into DMS (DMS 2.x plugin folder)
-ln -s "$PWD" ~/.config/dms/plugins/audioHub
+```bash
+# Arch
+sudo pacman -S --needed jq bluez-utils pipewire-pulse python
+paru -S sony-device-center          # Sony controls (optional)
+paru -S earbuds                     # older Galaxy Buds (optional)
+systemctl --user enable --now sonyd # if you installed sony-device-center
+
+# Other distros: install jq, bluez and PipeWire's PulseAudio server
+# (pipewire-pulseaudio / pipewire-pulse); sony-device-center and earbuds
+# have to be built from source.
+
+# link the plugin into DMS
+git clone <this repo> ~/src/audio-hub
+ln -s ~/src/audio-hub ~/.config/dms/plugins/audioHub
 dms restart
 ```
 
 Then enable **Audio Hub** in Settings → Plugins, add it to the bar (and Control Center if you
 like), and look at its settings page.
 
-## Test the backend first
+### Pairing over LE (for Low latency / Game + mic)
 
-```bash
-bin/audio-hub status | jq
-bin/audio-hub noise-get <MAC>
-bin/audio-hub set-mode <MAC> lowlat
+The DMS Bluetooth menu only pairs Classic Bluetooth. For LE Audio, put the headset in pairing
+mode and in `bluetoothctl`:
+
+```
+scan le
+bearer <MAC> le
+pair <MAC>
 ```
 
-`bin/audio-hub --help` lists every command.
+## Known issues
 
-## Notes
+- **Disconnect doesn't stick for LE-paired devices.** After a disconnect, BlueZ reconnects a
+  device it has an LE pairing with within a second (seen with `btmon` and on D-Bus: no program
+  asks for it, `bluetoothd` does it on its own). That's why middle-click only connects. Turning a
+  Sony headset off works; removing the LE pairing also makes disconnect work again, but loses the
+  LE Audio modes.
+- **Headset mode isn't restored on reconnect**: WirePlumber's Bluetooth autoswitch puts the device
+  back on A2DP whenever nothing is using the mic, so restoring it would be undone right away.
+- `sonyd` sometimes keeps a dead control channel after many reconnects. The backend restarts it
+  and retries once.
 
-- Device type is detected by name (Sony / Galaxy Buds). Other devices still get connect, output,
-  volume and mode switching, just no noise control.
-- Mode chips only appear for links the device has paired: LE modes need the device paired over LE
-  (`LE.Paired: yes` in `bluetoothctl info`). New LE pairings have to be done in `bluetoothctl`.
-- Turning a Sony headset off talks to it directly (`bin/sony-power-off`, protocol from
-  Gadgetbridge), because `sonyctl` can't. `sonyd` is stopped for that moment and started again.
-- If Sony commands time out after many reconnects, the backend restarts `sonyd` and retries once.
-- Logs: `journalctl --user -f | grep -i audiohub` or run DMS from a terminal.
+## How it works
+
+- `bin/audio-hub` — bash backend that does all the system work (`bluetoothctl`, `busctl`, `pactl`,
+  `sonyctl`, `earbuds`) and prints JSON. `bin/audio-hub --help` lists every command.
+- `AudioHubDaemon.qml` — runs once and is the only thing that polls: status every 6 s (every 2 s
+  while a popout is open or an action runs), noise state every 30 s. Also IPC, mode restore and
+  battery toasts.
+- `AudioHubWidget.qml` — bar icon, popout and Control Center tile (one per bar). Shows what the
+  daemon shares and runs actions.
+- `AudioHubSettings.qml` — settings page.
+
+```bash
+bin/audio-hub status | jq      # what the widget sees
+```
+
+Logs: `journalctl --user -f | grep -i audiohub`, or run DMS from a terminal.
 
 ## Development
 
 ```bash
-# IDE support: link into the dux-shell checkout and open VSCode in its quickshell/ folder
-ln -s /mnt/data/PersonalProjects/DankMaterialShellAudioHub ~/extras/dux-shell/quickshell/dms-plugins/audioHub
+# IDE support: link into a DMS checkout and open its quickshell/ folder
+ln -s "$PWD" ~/path/to/dms/quickshell/dms-plugins/audioHub
 
 # reload after editing (new files need `dms restart`)
 dms ipc call plugins reload audioHub

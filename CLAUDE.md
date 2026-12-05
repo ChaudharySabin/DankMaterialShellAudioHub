@@ -7,7 +7,7 @@ switch outputs, connect devices, switch Hi-Fi / LE Audio modes, and control ANC 
 
 - `plugin.json` — manifest (composite: `components.daemon` + `components.widget`, plus `settings`). Plugin id is `audioHub` (must match every `I18n.trFor("audioHub", …)` call).
 - `AudioHubWidget.qml` — bar pills, popout, Control Center tile. Created once per bar (3 instances here), so nothing here may run "once": no IPC, toasts or restores.
-- `AudioHubDaemon.qml` — created once: IPC handler (`dms ipc call audioHub …`), remember/restore last mode, low-battery toasts. Talks to widgets through `PluginService` global vars (`busy`, `kick`, `noiseKick`).
+- `AudioHubDaemon.qml` — created once. **The only poller**: runs `status` (6 s, 2 s while a popout is open or an action runs) and `noise-get` (30 s) and publishes the results as `PluginService` global vars `hub` / `noise`. Also the IPC handler (`dms ipc call audioHub …`), remember/restore last mode, low-battery toasts. Widgets talk back through globals `kick` (refresh now), `noiseKick` (`{mac}` or all), `openPopouts` (count), `busy`.
 - `AudioHubSettings.qml` — settings page (`PluginSettings`).
 - `AudioHub.js` — shared pure helpers (`.pragma library`).
 - `bin/audio-hub` — bash backend. **All system work happens here** (bluetoothctl, pactl, sonyctl, earbuds). It prints JSON or a one-line message; non-zero exit = error, and its stdout is shown to the user in a toast.
@@ -19,7 +19,7 @@ Keep this split: UI in QML, system calls in the script. Don't run shell commands
 ## Backend (`bin/audio-hub`)
 
 ```
-audio-hub status                      # JSON {defaultSink, defaultSource, devices[], sinks[], sources[]}
+audio-hub status                      # JSON {defaultSink, defaultSource, devices[], sinks[], sources[]}; one busctl GetManagedObjects + pactl, no bluetoothctl (it's polled)
 audio-hub connect|toggle <MAC> [bredr]
 audio-hub disconnect <MAC>
 audio-hub set-sink <sink-name>        # also moves playing streams
@@ -49,9 +49,9 @@ Testing without hardware: put fake `bluetoothctl` / `pactl` / `sonyctl` / `earbu
 - Shared widgets come from `qs.DCommon.Widgets` with the new names: `DIcon`, `DButton`, `DIconButton`, `DButtonGroup`, `DSlider`, `DFlickable`. Don't use the deprecated `Dank*` wrappers.
 - Pill sizing: `root.iconSize`, `root.textSize`, colors `Theme.widgetIconColor` / `Theme.widgetTextColor`. Popout uses `Theme.*` spacing/colors only, never hardcoded values.
 - Run commands with `Proc.runCommand(id, argv, (stdout, exitCode) => …, debounceMs, timeoutMs, root)` — always pass `root` as owner. Use distinct ids per action (`"audioHub.act.<cmd>.<mac>"`), because same-id calls coalesce.
-- Gate timers on `root.surfaceLive || root.popoutOpen`.
+- Widgets never poll the backend: they read `hub` / `noise` from the daemon's globals and call `kick()` after an action. `popoutOpen` is `interactionActive`.
 - `DButtonGroup` is controlled: bind `currentIndex` to state and act in `onSelectionChanged: (index, selected) => { if (selected) … }`. It does not set `currentIndex` itself.
-- `hub` is only reassigned when the status JSON actually changed (`lastStatus`), so Repeaters don't rebuild every poll. Keep that.
+- `hub` / `noise` are only reassigned when the daemon publishes a change (it compares with `lastStatus`), so Repeaters don't rebuild every poll. Keep that. Don't bind to `PluginService.getGlobalVar(...)` for big values: `globalVars` is one object, so such bindings re-run on every global change. Assign in `onGlobalVarChanged` instead.
 - All user-facing strings: `I18n.trFor("audioHub", "…")` with the literal id.
 - Errors: `ToastService.showError(title, message)`.
 - The *installed* DMS (2.1.2, source under `/run/user/1000/dms-shell/<hash>/`) is older than the dux-shell checkout: no `pillWheelAction` / `pillMiddleClickAction` (we use our own `PillInput` MouseArea). Check APIs there.
