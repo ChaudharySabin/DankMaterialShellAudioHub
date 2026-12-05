@@ -1,0 +1,66 @@
+# Audio Hub — DMS plugin
+
+A DankMaterialShell / Dux Modular Shell (DMS 2.1) bar widget for Bluetooth audio on Arch + niri:
+switch outputs, connect devices, switch Hi-Fi / LE Audio modes, and control ANC / ambient sound.
+
+## Layout
+
+- `plugin.json` — manifest. Plugin id is `audioHub` (must match every `I18n.trFor("audioHub", …)` call).
+- `AudioHubWidget.qml` — the whole UI: bar pills, popout, Control Center tile. No logic beyond state + calling the backend.
+- `bin/audio-hub` — bash backend. **All system work happens here** (bluetoothctl, pactl, sonyctl, earbuds). It prints JSON or a one-line message; non-zero exit = error, and its stdout is shown to the user in a toast.
+- `README.md` — user-facing install docs.
+
+Keep this split: UI in QML, system calls in the script. Don't run shell commands directly from QML.
+
+## Backend (`bin/audio-hub`)
+
+```
+audio-hub status                      # JSON {defaultSink, devices[], sinks[]}
+audio-hub connect|disconnect <MAC>
+audio-hub set-sink <sink-name>        # also moves playing streams
+audio-hub set-mode <MAC> hifi|lowlat|lowlat_mic|call
+audio-hub noise-get <MAC>             # {"mode": anc|ambient|off|unknown|unsupported, "level": N}
+audio-hub noise-set <MAC> anc|ambient|off [level]
+```
+
+- Modes map to PipeWire card profiles: `hifi` → `a2dp-sink*` (prefers LDAC), `lowlat` → `bap-sink`, `lowlat_mic` → `bap-duplex`, `call` → `headset-head-unit*`.
+- If the wanted profile isn't on the card, the script sets `bluetoothctl bearer <MAC> le|bredr`, reconnects and waits for it.
+- Device type comes from the name (`control_of`): `sony` → `sonyctl` (AUR `sony-device-center`, daemon `sonyd`), `galaxy` → `earbuds` (AUR), else `none`.
+- Uses `pactl -f json` + `jq` for parsing. Keep it `bash -n` clean; run `shellcheck -S warning bin/audio-hub` if available.
+- The file must stay executable in git (`git update-index --chmod=+x bin/audio-hub`).
+
+Testing without hardware: put fake `bluetoothctl` / `pactl` / `sonyctl` / `earbuds` scripts in a temp dir, prepend it to `PATH`, and run the commands above. Use real output captured from the machine as the fake output.
+
+## QML conventions (DMS 2.1)
+
+- Root is `PluginComponent` (`qs.Modules.Plugins`). Always define both `horizontalBarPill` and `verticalBarPill`.
+- Shared widgets come from `qs.DCommon.Widgets` with the new names: `DIcon`, `DButton`, `DIconButton`, `DButtonGroup`, `DSlider`, `DFlickable`. Don't use the deprecated `Dank*` wrappers.
+- Pill sizing: `root.iconSize`, `root.textSize`, colors `Theme.widgetIconColor` / `Theme.widgetTextColor`. Popout uses `Theme.*` spacing/colors only, never hardcoded values.
+- Run commands with `Proc.runCommand(id, argv, (stdout, exitCode) => …, debounceMs, timeoutMs, root)` — always pass `root` as owner. Use distinct ids per action (`"audioHub.act.<cmd>.<mac>"`), because same-id calls coalesce.
+- Gate timers on `root.surfaceLive || root.popoutOpen`.
+- `DButtonGroup` is controlled: bind `currentIndex` to state and act in `onSelectionChanged: (index, selected) => { if (selected) … }`. It does not set `currentIndex` itself.
+- `hub` is only reassigned when the status JSON actually changed (`lastStatus`), so Repeaters don't rebuild every poll. Keep that.
+- All user-facing strings: `I18n.trFor("audioHub", "…")` with the literal id.
+- Errors: `ToastService.showError(title, message)`.
+
+API reference lives in the local DMS checkout: `~/extras/dux-shell/quickshell` (`Modules/Plugins/PluginComponent.qml`, `Common/Theme.qml`, `PLUGINS/` examples, and the shared widgets in the `dux-qml-common` submodule under `DCommon/Widgets`). There is also a plugin-dev guide at `~/extras/dux-shell/.agents/skills/dms-plugin-dev/`. Check the real source before using a property or widget you're unsure of.
+
+## Dev loop
+
+```bash
+# the plugin is symlinked into DMS and into the dux-shell checkout (for qmlls)
+#   ~/.config/dms/plugins/audioHub -> this repo
+#   ~/extras/dux-shell/quickshell/dms-plugins/audioHub -> this repo
+dms ipc call plugins reload audioHub     # after editing existing files
+dms restart                              # after ADDING a new QML/JS file (Qt caches dir listings)
+dms ipc call plugins status audioHub
+bin/audio-hub status | jq                # backend on its own
+```
+
+## Hardware context (the author's machine)
+
+- Sony WH-1000XM6 `58:18:62:FD:82:B3` — dual mode. Classic (A2DP LDAC, HFP) + LE Audio (LC3: `bap-sink`, `bap-duplex`). When both links are up, all profiles show on one card and switching is instant.
+- Galaxy Buds2 Pro `F4:2B:8C:4A:BB:70` — Classic works; its LE pairing has failed authentication before, and that LE retry loop blocked the XM6's LE link. Either re-pair over LE or keep it `bearer … bredr`.
+- Adapter: MediaTek, BT 5.3, LE Audio capable. BlueZ has `Experimental`/`KernelExperimental = true`.
+- New LE pairings must be done in `bluetoothctl` (`scan le`, `bearer <MAC> le`, `pair`) with the device in pairing mode; pairing from the DMS Bluetooth menu only pairs Classic.
+- Media keys are handled by niri binds + `playerctld` (systemd user service); not this plugin's job.
