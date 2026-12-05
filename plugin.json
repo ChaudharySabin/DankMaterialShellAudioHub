@@ -1,0 +1,14 @@
+{
+    "id": "audioHub",
+    "name": "Audio Hub",
+    "description": "Switch Bluetooth audio devices and outputs, change Hi-Fi / low-latency modes and control noise cancelling",
+    "version": "1.1.0",
+    "author": "sabin",
+    "type": "widget",
+    "capabilities": ["dankbar-widget", "control-center"],
+    "component": "./AudioHubWidget.qml",
+    "icon": "headphones",
+    "requires_dms": ">=2.0.0",
+    "dependencies": ["bluez-utils", "pipewire-pulse", "jq"],
+    "permissions": ["settings_read", "process"]
+}

@@ -1,0 +1,307 @@
+#!/usr/bin/env bash
+# audio-hub — backend for the Audio Hub DMS widget.
+#
+#   audio-hub status                    JSON: Bluetooth audio devices + PipeWire outputs
+#   audio-hub connect <MAC>             connect and make it the default output
+#   audio-hub disconnect <MAC>
+#   audio-hub set-sink <sink-name>      make a sink the default and move playing streams to it
+#   audio-hub set-mode <MAC> <mode>     hifi | lowlat | lowlat_mic | call
+#   audio-hub noise-get <MAC>           JSON: {"mode": "anc|ambient|off|unknown", "level": N}
+#   audio-hub noise-set <MAC> <anc|ambient|off> [level]
+#
+# Needs: bluez (bluetoothctl), pipewire-pulse (pactl), wireplumber, jq.
+# Noise control: Sony -> sonyctl (sony-device-center), Galaxy Buds -> earbuds.
+
+set -uo pipefail
+
+SONY_AMBIENT_DEFAULT=10   # sonyctl ambient level 1-20
+GALAXY_AMBIENT_DEFAULT=2  # earbuds ambient level 1-4
+
+die() { echo "$*"; exit 1; }   # stdout, so the widget can show the message
+need() { command -v "$1" >/dev/null 2>&1; }
+card_of() { echo "bluez_card.${1//:/_}"; }
+sink_prefix_of() { echo "bluez_output.${1//:/_}"; }
+source_prefix_of() { echo "bluez_input.${1//:/_}"; }
+
+control_of() {  # name -> sony | galaxy | none
+    local n="${1,,}"
+    case "$n" in
+        *wh-1000*|*wf-1000*|*linkbuds*|*ult\ wear*|*wh-ch*|*wf-c*|*sony*) echo sony ;;
+        *galaxy\ buds*|*buds2*|*buds\ 2*|*buds\ pro*|*buds\ live*|*buds+*|*buds\ fe*|*buds3*|*buds\ 3*) echo galaxy ;;
+        *) echo none ;;
+    esac
+}
+
+cards_json() { pactl -f json list cards 2>/dev/null || echo '[]'; }
+sinks_json() { pactl -f json list sinks 2>/dev/null || echo '[]'; }
+
+card_profiles() {  # MAC -> one available profile name per line
+    cards_json | jq -r --arg c "$(card_of "$1")" '
+        .[] | select(.name == $c) | .profiles | to_entries[]
+        | select(.value.available != false) | .key'
+}
+
+device_sink() {  # MAC -> sink name (empty if none)
+    sinks_json | jq -r --arg p "$(sink_prefix_of "$1")" \
+        '[.[] | select(.name | startswith($p)) | .name][0] // empty'
+}
+
+device_source() {
+    pactl -f json list sources 2>/dev/null | jq -r --arg p "$(source_prefix_of "$1")" \
+        '[.[] | select(.name | startswith($p)) | .name][0] // empty'
+}
+
+wait_for() {  # seconds, command... ; polls every 0.5s until the command succeeds
+    local tries=$(( $1 * 2 )); shift
+    while (( tries-- > 0 )); do
+        "$@" && return 0
+        sleep 0.5
+    done
+    return 1
+}
+
+has_sink() { [[ -n "$(device_sink "$1")" ]]; }
+is_connected() { bluetoothctl info "$1" 2>/dev/null | grep -q "^\s*Connected: yes"; }
+
+move_streams_to() {  # sink name
+    local id
+    for id in $(pactl -f json list sink-inputs 2>/dev/null | jq -r '.[].index'); do
+        pactl move-sink-input "$id" "$1" >/dev/null 2>&1 || true
+    done
+}
+
+make_default() {  # MAC [with_mic]
+    local sink src
+    sink=$(device_sink "$1")
+    [[ -n "$sink" ]] || return 1
+    pactl set-default-sink "$sink"
+    move_streams_to "$sink"
+    if [[ "${2:-}" == mic ]]; then
+        src=$(device_source "$1")
+        [[ -n "$src" ]] && pactl set-default-source "$src"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------- status
+
+device_json() {  # MAC NAME
+    local mac="$1" name="$2" info
+    info=$(bluetoothctl info "$mac" 2>/dev/null) || return 0
+
+    # Only audio devices: classic Audio Sink or LE Audio Stream Control
+    grep -qE "Audio Sink|Audio Stream Control|0000110b-|0000184e-" <<<"$info" || return 0
+
+    local connected=false battery=-1 bredr le icon
+    grep -q "^\s*Connected: yes" <<<"$info" && connected=true
+    battery=$(sed -nE 's/^\s*Battery Percentage: .*\(([0-9]+)\).*/\1/p' <<<"$info" | head -1)
+    [[ -n "$battery" ]] || battery=-1
+    icon=$(sed -nE 's/^\s*Icon: (.*)/\1/p' <<<"$info" | head -1)
+
+    # Dual-mode devices report BREDR./LE. lines; single-mode ones don't.
+    if grep -q "BREDR.Paired" <<<"$info"; then
+        bredr=$(grep -q "BREDR.Paired: yes" <<<"$info" && echo true || echo false)
+        le=$(grep -q "LE.Paired: yes" <<<"$info" && echo true || echo false)
+    else
+        bredr=$(grep -q "0000110b-\|Audio Sink" <<<"$info" && echo true || echo false)
+        le=$(grep -q "0000184e-\|Audio Stream Control" <<<"$info" && echo true || echo false)
+    fi
+    local has_le_audio=false
+    grep -qE "Audio Stream Control|0000184e-" <<<"$info" && has_le_audio=true
+
+    local card active="" profiles="[]" sink=""
+    card=$(card_of "$mac")
+    if [[ "$connected" == true ]]; then
+        local cj
+        cj=$(cards_json | jq -c --arg c "$card" '[.[] | select(.name == $c)][0] // {}')
+        active=$(jq -r '.active_profile // ""' <<<"$cj")
+        profiles=$(jq -c '[.profiles // {} | to_entries[] | select(.value.available != false) | .key]' <<<"$cj")
+        sink=$(device_sink "$mac")
+    fi
+
+    jq -nc \
+        --arg mac "$mac" --arg name "$name" --arg icon "$icon" \
+        --argjson connected "$connected" --argjson battery "$battery" \
+        --argjson bredr "$bredr" --argjson le "$le" --argjson leaudio "$has_le_audio" \
+        --arg active "$active" --argjson profiles "$profiles" --arg sink "$sink" \
+        --arg control "$(control_of "$name")" '
+        def mode_of(p):
+            if p | startswith("a2dp") then "hifi"
+            elif p == "bap-duplex" then "lowlat_mic"
+            elif p | startswith("bap") then "lowlat"
+            elif (p | startswith("headset")) or (p | startswith("handsfree")) then "call"
+            else "" end;
+        {
+          mac: $mac, name: $name, icon: $icon, connected: $connected, battery: $battery,
+          control: $control, activeProfile: $active, activeMode: mode_of($active),
+          profiles: $profiles, sink: $sink,
+          modes: [
+            {id: "hifi",       label: "Hi-Fi",      icon: "high_quality",  available: $bredr},
+            {id: "lowlat",     label: "Low latency", icon: "speed",         available: ($le and $leaudio)},
+            {id: "lowlat_mic", label: "Game + mic",  icon: "sports_esports", available: ($le and $leaudio)},
+            {id: "call",       label: "Headset",     icon: "call",          available: $bredr}
+          ] | map(select(.available))
+        }'
+}
+
+cmd_status() {
+    local default_sink devices="" mac name
+    default_sink=$(pactl get-default-sink 2>/dev/null || true)
+
+    while read -r _ mac name; do
+        [[ "$mac" =~ ^([0-9A-F]{2}:){5}[0-9A-F]{2}$ ]] || continue
+        devices+="$(device_json "$mac" "$name")"$'\n'
+    done < <(bluetoothctl devices Paired 2>/dev/null)
+
+    local devs_json sinks
+    devs_json=$(printf '%s' "$devices" | jq -sc '.')
+    sinks=$(sinks_json | jq -c --arg d "$default_sink" '[.[] | {
+        name, description: (.description // .name),
+        bluetooth: (.name | startswith("bluez_output")),
+        isDefault: (.name == $d)}]')
+
+    jq -nc --argjson devices "$devs_json" --argjson sinks "$sinks" --arg def "$default_sink" \
+        '{defaultSink: $def, devices: $devices, sinks: $sinks}'
+}
+
+# ---------------------------------------------------------------- actions
+
+cmd_connect() {
+    local mac="$1"
+    bluetoothctl connect "$mac" >/dev/null 2>&1 || die "could not connect to $mac (is it on and nearby?)"
+    wait_for 10 has_sink "$mac" || die "connected, but no audio output appeared"
+    make_default "$mac"
+    echo "connected"
+}
+
+cmd_disconnect() {
+    bluetoothctl disconnect "$1" >/dev/null 2>&1 || die "could not disconnect $1"
+    echo "disconnected"
+}
+
+cmd_set_sink() {
+    pactl set-default-sink "$1" || die "unknown output $1"
+    move_streams_to "$1"
+    echo "ok"
+}
+
+pick_profile() {  # MAC mode -> best matching profile name, or empty
+    local profiles
+    profiles=$(card_profiles "$1")
+    case "$2" in
+        hifi)       grep -m1 -x "a2dp-sink-ldac" <<<"$profiles" \
+                 || grep -m1 -x "a2dp-sink"      <<<"$profiles" \
+                 || grep -m1 "^a2dp-sink"        <<<"$profiles" ;;
+        lowlat)     grep -m1 -x "bap-sink"   <<<"$profiles" ;;
+        lowlat_mic) grep -m1 -x "bap-duplex" <<<"$profiles" ;;
+        call)       grep -m1 "^headset-head-unit" <<<"$profiles" \
+                 || grep -m1 "^handsfree"         <<<"$profiles" ;;
+    esac
+}
+
+profile_ready() { [[ -n "$(pick_profile "$1" "$2")" ]]; }
+
+cmd_set_mode() {
+    local mac="$1" mode="$2" profile bearer
+    case "$mode" in
+        hifi|call) bearer=bredr ;;
+        lowlat|lowlat_mic) bearer=le ;;
+        *) die "unknown mode $mode" ;;
+    esac
+
+    profile=$(pick_profile "$mac" "$mode")
+    if [[ -z "$profile" ]]; then
+        # The profile only exists on the other link (Classic vs LE): reconnect over it.
+        bluetoothctl bearer "$mac" "$bearer" >/dev/null 2>&1 || true
+        bluetoothctl disconnect "$mac" >/dev/null 2>&1 || true
+        sleep 2
+        bluetoothctl connect "$mac" >/dev/null 2>&1 || die "reconnect failed"
+        wait_for 12 profile_ready "$mac" "$mode" || die "mode $mode is not available on this device right now"
+        profile=$(pick_profile "$mac" "$mode")
+    fi
+
+    pactl set-card-profile "$(card_of "$mac")" "$profile" || die "could not switch to $profile"
+    wait_for 5 has_sink "$mac"
+    if [[ "$mode" == lowlat_mic || "$mode" == call ]]; then
+        make_default "$mac" mic
+    else
+        make_default "$mac"
+    fi
+    echo "$profile"
+}
+
+# ---------------------------------------------------------------- noise control
+
+name_of() { bluetoothctl info "$1" 2>/dev/null | sed -nE 's/^\s*Name: (.*)/\1/p' | head -1; }
+
+noise_json() { jq -nc --arg m "$1" --argjson l "${2:-0}" '{mode: $m, level: $l}'; }
+
+cmd_noise_get() {
+    local mac="$1" ctl out line
+    ctl=$(control_of "$(name_of "$mac")")
+    case "$ctl" in
+        sony)
+            need sonyctl || { noise_json unsupported; return; }
+            out=$(timeout 10 sonyctl info 2>/dev/null) || { noise_json unknown; return; }
+            line=$(awk '/Noise Control:/{getline; gsub(/^ +/, ""); print; exit}' <<<"$out")
+            case "$line" in
+                "Noise Cancelling"*) noise_json anc ;;
+                Ambient*) noise_json ambient "$(grep -oE '[0-9]+' <<<"$line" | head -1)" ;;
+                Off*) noise_json off ;;
+                *) noise_json unknown ;;
+            esac ;;
+        galaxy)
+            need earbuds || { noise_json unsupported; return; }
+            out=$(timeout 10 earbuds -s "$mac" status -o json 2>/dev/null) || { noise_json unknown; return; }
+            jq -c '[.. | objects | select(has("noise_reduction"))][0] as $s
+                   | if $s == null then {mode: "unknown", level: 0}
+                     elif $s.noise_reduction then {mode: "anc", level: 0}
+                     elif $s.ambient_sound_enabled then {mode: "ambient", level: ($s.ambient_sound_volume // 0)}
+                     else {mode: "off", level: 0} end' <<<"$out" 2>/dev/null || noise_json unknown ;;
+        *) noise_json unsupported ;;
+    esac
+}
+
+cmd_noise_set() {
+    local mac="$1" mode="$2" level="${3:-}" ctl
+    ctl=$(control_of "$(name_of "$mac")")
+    case "$ctl" in
+        sony)
+            need sonyctl || die "sonyctl not found (install sony-device-center)"
+            case "$mode" in
+                anc)     timeout 15 sonyctl anc on ;;
+                ambient) timeout 15 sonyctl ambient "${level:-$SONY_AMBIENT_DEFAULT}" ;;
+                off)     timeout 15 sonyctl anc off ;;
+                *) die "unknown noise mode $mode" ;;
+            esac ;;
+        galaxy)
+            need earbuds || die "earbuds not found (install the earbuds AUR package)"
+            case "$mode" in
+                anc)     timeout 15 earbuds -s "$mac" set ambientsound 0 >/dev/null 2>&1
+                         timeout 15 earbuds -s "$mac" enable anc ;;
+                ambient) timeout 15 earbuds -s "$mac" disable anc >/dev/null 2>&1
+                         timeout 15 earbuds -s "$mac" set ambientsound "${level:-$GALAXY_AMBIENT_DEFAULT}" ;;
+                off)     timeout 15 earbuds -s "$mac" disable anc >/dev/null 2>&1
+                         timeout 15 earbuds -s "$mac" set ambientsound 0 ;;
+                *) die "unknown noise mode $mode" ;;
+            esac ;;
+        *) die "no noise control available for this device" ;;
+    esac
+}
+
+# ---------------------------------------------------------------- main
+
+for t in bluetoothctl pactl jq; do need "$t" || die "missing dependency: $t"; done
+
+cmd="${1:-status}"; shift || true
+case "$cmd" in
+    status)     cmd_status ;;
+    connect)    [[ $# -ge 1 ]] || die "usage: connect <MAC>";          cmd_connect "$1" ;;
+    disconnect) [[ $# -ge 1 ]] || die "usage: disconnect <MAC>";       cmd_disconnect "$1" ;;
+    set-sink)   [[ $# -ge 1 ]] || die "usage: set-sink <sink>";        cmd_set_sink "$1" ;;
+    set-mode)   [[ $# -ge 2 ]] || die "usage: set-mode <MAC> <mode>";  cmd_set_mode "$1" "$2" ;;
+    noise-get)  [[ $# -ge 1 ]] || die "usage: noise-get <MAC>";        cmd_noise_get "$1" ;;
+    noise-set)  [[ $# -ge 2 ]] || die "usage: noise-set <MAC> <mode> [level]"; cmd_noise_set "$@" ;;
+    -h|--help|help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) die "unknown command: $cmd (try --help)" ;;
+esac
