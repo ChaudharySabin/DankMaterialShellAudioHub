@@ -1,0 +1,360 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Common
+import qs.Services
+import qs.Modules.Plugins
+import "AudioHub.js" as Hub
+
+// Runs once (bar widgets are created per bar/screen). Owns everything that must
+// not happen several times: IPC, low-battery toasts, remembering/restoring modes.
+PluginComponent {
+    id: root
+
+    readonly property string backend: decodeURIComponent(Qt.resolvedUrl("bin/audio-hub").toString().replace("file://", ""))
+
+    property var hub: ({ "defaultSink": "", "devices": [], "sinks": [], "sources": [] })
+    property string lastStatus: ""
+    property bool firstPoll: true
+    property var prev: ({})        // mac -> { connected, mode }
+    property var warnedAt: ({})    // mac -> battery threshold already warned about
+    property var restoring: ({})   // mac -> true while a restore is pending/running
+    property var lastBusyAt: ({})  // mac -> last time an action (mode switch, connect…) was running
+
+    // Mode switches make dual-mode headsets drop and reconnect for a moment. That must
+    // not look like a fresh connection, or we'd "restore" the mode the user just left.
+    function recentlyBusy(mac) {
+        const busy = PluginService.getGlobalVar("audioHub", "busy", {});
+        return !!busy[mac] || (Date.now() - (lastBusyAt[mac] || 0)) < 20000;
+    }
+
+    Connections {
+        target: PluginService
+        function onGlobalVarChanged(pluginId, varName) {
+            if (pluginId !== "audioHub" || varName !== "busy")
+                return;
+            // Stamp devices that are busy now and those that just stopped being busy
+            const busy = PluginService.getGlobalVar("audioHub", "busy", {});
+            const t = Object.assign({}, root.lastBusyAt);
+            const now = Date.now();
+            Object.keys(busy).concat(root.prevBusy).forEach(mac => t[mac] = now);
+            root.prevBusy = Object.keys(busy);
+            root.lastBusyAt = t;
+        }
+    }
+    property var prevBusy: []
+
+    readonly property string favoriteMac: pluginData.favoriteMac || ""
+    readonly property var leDisabled: pluginData.leDisabled || []
+    readonly property bool restoreMode: pluginData.restoreMode !== false
+    readonly property bool batteryWarn: pluginData.batteryWarn !== false
+    readonly property int batteryLevel: pluginData.batteryLevel || 20
+
+    // ------------------------------------------------------------ shared state
+
+    function kick() {
+        // Tells every bar widget to refresh now instead of at its next poll
+        PluginService.setGlobalVar("audioHub", "kick", Date.now());
+    }
+
+    function setBusy(mac, label) {
+        const b = Object.assign({}, PluginService.getGlobalVar("audioHub", "busy", {}));
+        if (label)
+            b[mac] = { "label": label, "since": Date.now() };
+        else
+            delete b[mac];
+        PluginService.setGlobalVar("audioHub", "busy", b);
+    }
+
+    function lastModes() {
+        return PluginService.loadPluginState("audioHub", "lastModes", {}) || {};
+    }
+
+    function saveLastMode(mac, mode) {
+        const m = Object.assign({}, lastModes());
+        if (m[mac] === mode)
+            return;
+        m[mac] = mode;
+        PluginService.savePluginState("audioHub", "lastModes", m);
+    }
+
+    // ------------------------------------------------------------ backend
+
+    function run(id, args, callback, timeoutMs) {
+        Proc.runCommand("audioHub.daemon." + id, [backend].concat(args), (stdout, exitCode) => {
+            if (callback)
+                callback((stdout || "").trim(), exitCode);
+        }, 0, timeoutMs || 30000, root);
+    }
+
+    // Runs a device action, shows it as busy on every widget, toasts on failure
+    function act(mac, label, args, after) {
+        setBusy(mac, label);
+        run("act." + args[0] + "." + mac, args, (out, code) => {
+            setBusy(mac, "");
+            if (code !== 0)
+                ToastService.showError(I18n.trFor("audioHub", "Audio Hub"), out || label);
+            refresh();
+            kick();
+            if (after)
+                after(code === 0, out);
+        }, 60000);
+    }
+
+    function refresh() {
+        run("status", ["status"], (out, code) => {
+            if (code !== 0)
+                return;
+            if (out !== lastStatus) {
+                try {
+                    hub = JSON.parse(out);
+                    lastStatus = out;
+                } catch (e) {
+                    console.warn("audioHub daemon: bad status JSON", e);
+                    return;
+                }
+            }
+            processStatus();    // every poll: "same mode twice" needs unchanged polls too
+        }, 15000);
+    }
+
+    Timer {
+        interval: 6000
+        running: true
+        repeat: true
+        triggeredOnStart: true
+        onTriggered: root.refresh()
+    }
+
+    Component {
+        id: delayComp
+        Timer {
+            property var fn
+            repeat: false
+            onTriggered: {
+                fn();
+                destroy();
+            }
+        }
+    }
+
+    function later(ms, fn) {
+        delayComp.createObject(root, { "interval": ms, "fn": fn }).start();
+    }
+
+    // ------------------------------------------------------------ watching devices
+
+    function processStatus() {
+        const next = {};
+        (hub.devices || []).forEach(dev => {
+            const p = prev[dev.mac] || {};
+            next[dev.mac] = { "connected": dev.connected, "mode": dev.activeMode };
+            if (!dev.connected)
+                return;
+
+            // Just connected: put it back into the mode it was last used in
+            if (!p.connected && !firstPoll && restoreMode && !recentlyBusy(dev.mac))
+                scheduleRestore(dev.mac);
+
+            // Remember the mode once it has been the same for two polls (skips the
+            // short-lived profiles a device passes through while switching)
+            if (dev.activeMode && dev.activeMode === p.mode && !restoring[dev.mac] && !recentlyBusy(dev.mac))
+                saveLastMode(dev.mac, dev.activeMode);
+
+            checkBattery(dev);
+        });
+        prev = next;
+        firstPoll = false;
+    }
+
+    function setRestoring(mac, on) {
+        const r = Object.assign({}, restoring);
+        if (on)
+            r[mac] = true;
+        else
+            delete r[mac];
+        restoring = r;
+    }
+
+    function scheduleRestore(mac) {
+        if (restoring[mac])
+            return;
+        setRestoring(mac, true);
+        // Give the device a moment to settle on its default profile first
+        later(4000, () => {
+            const dev = (hub.devices || []).find(d => d.mac === mac);
+            const saved = lastModes()[mac];
+            if (!dev || !dev.connected || !saved || dev.activeMode === saved || !Hub.modeAllowed(dev, saved, leDisabled) || PluginService.getGlobalVar("audioHub", "busy", {})[mac]) {
+                setRestoring(mac, false);
+                return;
+            }
+            act(mac, I18n.trFor("audioHub", "Restoring %1…").arg(saved), ["set-mode", mac, saved], () => {
+                // keep "restoring" until the next poll has seen the final mode
+                later(12000, () => setRestoring(mac, false));
+            });
+        });
+    }
+
+    function checkBattery(dev) {
+        if (!batteryWarn || dev.battery < 0)
+            return;
+        const warned = warnedAt[dev.mac];
+        let level = 0;
+        if (dev.battery <= 5 && !(warned <= 5))
+            level = 5;
+        else if (dev.battery <= batteryLevel && warned === undefined)
+            level = batteryLevel;
+
+        const w = Object.assign({}, warnedAt);
+        if (level > 0) {
+            w[dev.mac] = level;
+            warnedAt = w;
+            const msg = I18n.trFor("audioHub", "%1 battery at %2%").arg(dev.name).arg(dev.battery);
+            if (level === 5)
+                ToastService.showError(msg);
+            else
+                ToastService.showWarning(msg);
+        } else if (warned !== undefined && dev.battery > batteryLevel + 5) {
+            delete w[dev.mac];   // charged again: warn next time it runs low
+            warnedAt = w;
+        }
+    }
+
+    // ------------------------------------------------------------ IPC
+    //   dms ipc call audioHub toggle <device>      connect / disconnect (name, part of name or MAC)
+    //   dms ipc call audioHub toggleFavorite
+    //   dms ipc call audioHub connect <device>
+    //   dms ipc call audioHub disconnect <device>
+    //   dms ipc call audioHub powerOff <device>     turn the headset off (Sony)
+    //   dms ipc call audioHub output <device|next|prev>
+    //   dms ipc call audioHub mode <hifi|lowlat|lowlat_mic|call>    (active device)
+    //   dms ipc call audioHub noise <anc|ambient|off|cycle>         (active device)
+    //   dms ipc call audioHub status
+
+    function connectArgs(dev) {
+        const args = ["connect", dev.mac];
+        if (leDisabled.indexOf(dev.mac) !== -1)
+            args.push("bredr");
+        return args;
+    }
+
+    function toggleDevice(dev) {
+        if (dev.connected)
+            act(dev.mac, I18n.trFor("audioHub", "Disconnecting…"), ["disconnect", dev.mac]);
+        else
+            act(dev.mac, I18n.trFor("audioHub", "Connecting…"), connectArgs(dev));
+    }
+
+    IpcHandler {
+        target: "audioHub"
+
+        function status(): string {
+            const dev = Hub.activeDevice(root.hub);
+            return JSON.stringify({
+                "active": dev ? dev.name : null,
+                "mode": dev ? dev.activeMode : null,
+                "codec": dev ? dev.codec : null,
+                "battery": dev ? dev.battery : null,
+                "output": root.hub.defaultSink,
+                "devices": (root.hub.devices || []).map(d => d.name + (d.connected ? " (connected)" : ""))
+            });
+        }
+
+        function toggle(device: string): string {
+            const dev = Hub.findDevice(root.hub, device, root.favoriteMac);
+            if (!dev)
+                return "no such device: " + device;
+            root.toggleDevice(dev);
+            return (dev.connected ? "disconnecting " : "connecting ") + dev.name;
+        }
+
+        function toggleFavorite(): string {
+            if (!root.favoriteMac)
+                return "no favourite device set (star one in the Audio Hub popout)";
+            return toggle(root.favoriteMac);
+        }
+
+        function connect(device: string): string {
+            const dev = Hub.findDevice(root.hub, device, root.favoriteMac);
+            if (!dev)
+                return "no such device: " + device;
+            if (dev.connected && dev.sink) {
+                root.run("sink", ["set-sink", dev.sink], () => root.kick(), 10000);
+                return "switched to " + dev.name;
+            }
+            root.act(dev.mac, I18n.trFor("audioHub", "Connecting…"), root.connectArgs(dev));
+            return "connecting " + dev.name;
+        }
+
+        function disconnect(device: string): string {
+            const dev = Hub.findDevice(root.hub, device, root.favoriteMac);
+            if (!dev)
+                return "no such device: " + device;
+            root.act(dev.mac, I18n.trFor("audioHub", "Disconnecting…"), ["disconnect", dev.mac]);
+            return "disconnecting " + dev.name;
+        }
+
+        function powerOff(device: string): string {
+            const dev = Hub.findDevice(root.hub, device, root.favoriteMac);
+            if (!dev)
+                return "no such device: " + device;
+            if (!dev.canPowerOff)
+                return dev.name + " can't be turned off from here";
+            if (!dev.connected)
+                return dev.name + " is not connected";
+            root.act(dev.mac, I18n.trFor("audioHub", "Turning off…"), ["power-off", dev.mac]);
+            return "turning off " + dev.name;
+        }
+
+        function output(device: string): string {
+            const d = (device || "").toLowerCase();
+            let sink = null;
+            if (d === "next" || d === "prev") {
+                sink = Hub.nextSink(root.hub, d === "next" ? 1 : -1);
+            } else {
+                const dev = Hub.findDevice(root.hub, device, root.favoriteMac);
+                if (dev && !dev.connected)
+                    return connect(device);
+                sink = dev && dev.sink ? (root.hub.sinks || []).find(s => s.name === dev.sink) : (root.hub.sinks || []).find(s => s.name.toLowerCase() === d || s.description.toLowerCase().indexOf(d) !== -1);
+            }
+            if (!sink)
+                return "no such output: " + device;
+            root.run("sink", ["set-sink", sink.name], () => {
+                root.refresh();
+                root.kick();
+            }, 10000);
+            return "output: " + sink.description;
+        }
+
+        function mode(mode: string): string {
+            const dev = Hub.activeDevice(root.hub);
+            if (!dev)
+                return "no connected device";
+            if (!Hub.modeAllowed(dev, mode, root.leDisabled))
+                return mode + " is not available on " + dev.name;
+            root.act(dev.mac, I18n.trFor("audioHub", "Switching to %1…").arg(mode), ["set-mode", dev.mac, mode]);
+            return "switching " + dev.name + " to " + mode;
+        }
+
+        function noise(mode: string): string {
+            const dev = Hub.activeDevice(root.hub);
+            if (!dev || dev.control === "none")
+                return "no device with noise control";
+            const apply = m => root.act(dev.mac, m + "…", ["noise-set", dev.mac, m], () => PluginService.setGlobalVar("audioHub", "noiseKick", Date.now()));
+            if (mode === "cycle") {
+                root.run("noise." + dev.mac, ["noise-get", dev.mac], out => {
+                    let cur = "";
+                    try {
+                        cur = JSON.parse(out).mode;
+                    } catch (e) {}
+                    apply(Hub.nextNoise(cur));
+                }, 15000);
+                return "cycling noise control on " + dev.name;
+            }
+            if (["anc", "ambient", "off"].indexOf(mode) === -1)
+                return "use anc, ambient, off or cycle";
+            apply(mode);
+            return "noise control " + mode + " on " + dev.name;
+        }
+    }
+}

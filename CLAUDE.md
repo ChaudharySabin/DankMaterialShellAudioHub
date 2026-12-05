@@ -8,6 +8,7 @@ switch outputs, connect devices, switch Hi-Fi / LE Audio modes, and control ANC 
 - `plugin.json` — manifest. Plugin id is `audioHub` (must match every `I18n.trFor("audioHub", …)` call).
 - `AudioHubWidget.qml` — the whole UI: bar pills, popout, Control Center tile. No logic beyond state + calling the backend.
 - `bin/audio-hub` — bash backend. **All system work happens here** (bluetoothctl, pactl, sonyctl, earbuds). It prints JSON or a one-line message; non-zero exit = error, and its stdout is shown to the user in a toast.
+- `bin/sony-power-off` — Python helper: powers a Sony headset off over its RFCOMM control channel (SDP lookup via libbluetooth, Gadgetbridge framing; V2 payload `24 03 01`, V1 `22 00 01`). `sonyctl` can't do this. The channel takes one client, so `audio-hub power-off` stops `sonyd` around it. Must stay executable.
 - `README.md` — user-facing install docs.
 
 Keep this split: UI in QML, system calls in the script. Don't run shell commands directly from QML.
@@ -21,6 +22,7 @@ audio-hub set-sink <sink-name>        # also moves playing streams
 audio-hub set-mode <MAC> hifi|lowlat|lowlat_mic|call
 audio-hub noise-get <MAC>             # {"mode": anc|ambient|off|unknown|unsupported, "level": N}
 audio-hub noise-set <MAC> anc|ambient|off [level]
+audio-hub power-off <MAC>             # Sony only; status shows canPowerOff
 ```
 
 - Modes map to PipeWire card profiles: `hifi` → `a2dp-sink*` (prefers LDAC), `lowlat` → `bap-sink`, `lowlat_mic` → `bap-duplex`, `call` → `headset-head-unit*`.

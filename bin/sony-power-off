@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Power off a Sony headset over its control channel (the "Sony | Headphones Connect" protocol).
+
+sonyctl has no power-off command, so this speaks the protocol directly, the same way
+Gadgetbridge does: find the RFCOMM channel of the Sony service with SDP, send the init
+request, then the power-off command.
+
+Usage: sony-power-off <MAC>
+The control channel only takes one client, so the caller must stop sonyd first.
+"""
+import ctypes
+import socket
+import sys
+import time
+
+SONY_UUID_V2 = "956C7B26-D49A-4BA8-B03F-B17D393CB6E2"
+SONY_UUID_V1 = "96CC203E-5068-46ad-B32D-E316F5E069BA"
+
+HEADER, TRAILER, ESCAPE = 0x3E, 0x3C, 0x3D
+ACK, COMMAND_1 = 0x01, 0x0C
+
+
+# ------------------------------------------------------------------ SDP (libbluetooth)
+
+class SdpList(ctypes.Structure):
+    pass
+
+
+SdpList._fields_ = [("next", ctypes.POINTER(SdpList)), ("data", ctypes.c_void_p)]
+
+
+def rfcomm_channel(mac, uuid):
+    bt = ctypes.CDLL("libbluetooth.so.3")
+    bt.sdp_connect.restype = ctypes.c_void_p
+    bt.sdp_connect.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+    bt.sdp_list_append.restype = ctypes.POINTER(SdpList)
+    bt.sdp_list_append.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    bt.sdp_service_search_attr_req.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+                                              ctypes.c_void_p, ctypes.POINTER(ctypes.POINTER(SdpList))]
+    bt.sdp_get_access_protos.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.POINTER(SdpList))]
+    bt.sdp_get_proto_port.argtypes = [ctypes.POINTER(SdpList), ctypes.c_int]
+    bt.sdp_close.argtypes = [ctypes.c_void_p]
+
+    any_addr = (ctypes.c_uint8 * 6)()
+    addr = (ctypes.c_uint8 * 6)(*reversed(bytes.fromhex(mac.replace(":", ""))))
+    session = bt.sdp_connect(ctypes.byref(any_addr), ctypes.byref(addr), 0x01)  # SDP_RETRY_IF_BUSY
+    if not session:
+        raise OSError("SDP connection failed")
+    try:
+        u = (ctypes.c_uint8 * 32)()  # uuid_t (type + 128-bit value), padded
+        raw = (ctypes.c_uint8 * 16)(*bytes.fromhex(uuid.replace("-", "")))
+        bt.sdp_uuid128_create(ctypes.byref(u), ctypes.byref(raw))
+        search = bt.sdp_list_append(None, ctypes.byref(u))
+        rng = ctypes.c_uint32(0x0000FFFF)
+        attrs = bt.sdp_list_append(None, ctypes.byref(rng))
+        resp = ctypes.POINTER(SdpList)()
+        if bt.sdp_service_search_attr_req(session, search, 2, attrs, ctypes.byref(resp)) < 0:  # SDP_ATTR_REQ_RANGE
+            raise OSError("SDP search failed")
+        node = resp
+        while node:
+            protos = ctypes.POINTER(SdpList)()
+            if bt.sdp_get_access_protos(node.contents.data, ctypes.byref(protos)) == 0:
+                port = bt.sdp_get_proto_port(protos, 0x0003)  # RFCOMM_UUID
+                if port > 0:
+                    return port
+            node = node.contents.next
+        return 0
+    finally:
+        bt.sdp_close(session)
+
+
+# ------------------------------------------------------------------ framing
+
+def escape(data):
+    out = bytearray()
+    for b in data:
+        if b in (HEADER, TRAILER, ESCAPE):
+            out += bytes([ESCAPE, b & 0xEF])
+        else:
+            out.append(b)
+    return out
+
+
+def encode(mtype, seq, payload):
+    body = bytes([mtype, seq]) + len(payload).to_bytes(4, "big") + bytes(payload)
+    return bytes([HEADER]) + escape(body) + escape([sum(body) & 0xFF]) + bytes([TRAILER])
+
+
+def read_messages(sock, buf):
+    """Returns (messages, rest). Each message is (type, seq, payload)."""
+    msgs = []
+    while True:
+        start = buf.find(bytes([HEADER]))
+        end = buf.find(bytes([TRAILER]), start + 1) if start != -1 else -1
+        if start == -1 or end == -1:
+            return msgs, buf
+        raw, buf = buf[start + 1:end], buf[end + 1:]
+        data, i = bytearray(), 0
+        while i < len(raw):
+            if raw[i] == ESCAPE and i + 1 < len(raw):
+                data.append(raw[i + 1] | 0x10)
+                i += 2
+            else:
+                data.append(raw[i])
+                i += 1
+        if len(data) >= 7:
+            n = int.from_bytes(data[2:6], "big")
+            msgs.append((data[0], data[1], bytes(data[6:6 + n])))
+
+
+class Link:
+    def __init__(self, sock):
+        self.sock, self.buf, self.seq = sock, b"", 0
+
+    def send(self, payload):
+        self.sock.send(encode(COMMAND_1, self.seq, payload))
+
+    def wait(self, want, timeout):
+        """Reads until a COMMAND_1 starting with byte `want` (or an ACK if want is None)."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.sock.settimeout(max(0.05, deadline - time.monotonic()))
+            try:
+                chunk = self.sock.recv(1024)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            msgs, self.buf = read_messages(self.sock, self.buf + chunk)
+            for mtype, seq, payload in msgs:
+                if mtype == ACK:
+                    self.seq = seq
+                    if want is None:
+                        return True
+                else:
+                    self.sock.send(encode(ACK, 1 - seq, b""))
+                    if want is not None and payload[:1] == bytes([want]):
+                        return payload
+        return None
+
+
+def main():
+    if len(sys.argv) != 2:
+        print("usage: sony-power-off <MAC>")
+        return 2
+    mac = sys.argv[1]
+
+    channel, uuid_used = 0, None
+    for uuid in (SONY_UUID_V2, SONY_UUID_V1):
+        channel = rfcomm_channel(mac, uuid)
+        if channel:
+            uuid_used = uuid
+            break
+    if not channel:
+        print("this headset has no Sony control channel")
+        return 1
+
+    sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+    sock.settimeout(8)
+    try:
+        sock.connect((mac, channel))
+    except OSError as e:
+        print(f"could not open the control channel: {e.strerror or e}")
+        return 1
+
+    link = Link(sock)
+    reply = None
+    for _ in range(3):  # headsets sometimes ignore the first init
+        link.send(b"\x00\x00")
+        reply = link.wait(0x01, 1.5)
+        if reply:
+            break
+    if not reply:
+        print("headset did not answer")
+        return 1
+
+    # 4-byte init reply = protocol v1 (XM3 era), longer = v2
+    link.send(b"\x22\x00\x01" if len(reply) == 4 else b"\x24\x03\x01")
+    acked = link.wait(None, 3)
+    try:
+        sock.close()
+    except OSError:
+        pass
+    print("powering off" if acked else "power-off sent (no reply)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

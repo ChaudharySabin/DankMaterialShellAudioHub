@@ -6,6 +6,7 @@ import qs.Widgets
 import qs.DCommon.Widgets
 import qs.Modules.Plugins
 import qs.Modules.ControlCenter.Widgets
+import "AudioHub.js" as Hub
 
 PluginComponent {
     id: root
@@ -16,24 +17,29 @@ PluginComponent {
 
     readonly property string backend: decodeURIComponent(Qt.resolvedUrl("bin/audio-hub").toString().replace("file://", ""))
 
-    property var hub: ({ "defaultSink": "", "devices": [], "sinks": [] })
+    property var hub: ({ "defaultSink": "", "defaultSource": "", "devices": [], "sinks": [], "sources": [] })
     property string lastStatus: ""
-    property var noise: ({})     // mac -> { mode, level }
-    property var busy: ({})      // mac -> label while an action runs
+    property var noise: ({})     // mac -> { mode, level, eq?, batteries? }
+    property var dsee: ({})      // mac -> on|off|auto (sonyctl can't read it back, so it's the last value set here)
     property bool popoutOpen: false
+    property real now: Date.now()
 
-    readonly property var connectedDevices: (hub.devices || []).filter(d => d.connected)
+    // mac -> { label, slowLabel, since } — shared through PluginService so every bar
+    // instance (and the daemon) shows the same progress
+    readonly property var busy: PluginService.getGlobalVar("audioHub", "busy", {})
 
-    // The Bluetooth device that currently plays audio, or the first connected one
-    readonly property var activeDevice: {
-        const devs = connectedDevices;
-        for (let i = 0; i < devs.length; i++)
-            if (devs[i].sink && devs[i].sink === hub.defaultSink)
-                return devs[i];
-        return devs.length > 0 ? devs[0] : null;
-    }
+    // settings
+    readonly property string favoriteMac: pluginData.favoriteMac || ""
+    readonly property bool clickFavorite: (pluginData.clickAction || "popout") === "favorite" && favoriteMac !== ""
+    readonly property var leDisabled: pluginData.leDisabled || []
+    readonly property bool showCodec: pluginData.showCodec !== false
+
+    readonly property var connectedDevices: Hub.connectedDevices(hub)
+    readonly property var activeDevice: Hub.activeDevice(hub)
+    readonly property var favoriteDevice: (hub.devices || []).find(d => d.mac === favoriteMac) || null
 
     readonly property var defaultSinkInfo: (hub.sinks || []).find(s => s.isDefault) || null
+    readonly property var defaultSourceInfo: (hub.sources || []).find(s => s.isDefault) || null
     readonly property bool btActive: !!activeDevice && !!activeDevice.sink && activeDevice.sink === hub.defaultSink
     readonly property var activeNoise: activeDevice ? (noise[activeDevice.mac] || null) : null
 
@@ -47,6 +53,22 @@ PluginComponent {
         { "id": "anc", "text": I18n.trFor("audioHub", "ANC"), "icon": "hearing_disabled" },
         { "id": "ambient", "text": I18n.trFor("audioHub", "Ambient"), "icon": "hearing" },
         { "id": "off", "text": I18n.trFor("audioHub", "Off"), "icon": "do_not_disturb_on" }
+    ]
+    readonly property var sonyEqPresets: [
+        { "id": "off", "text": I18n.trFor("audioHub", "Off") },
+        { "id": "bright", "text": I18n.trFor("audioHub", "Bright") },
+        { "id": "excited", "text": I18n.trFor("audioHub", "Excited") },
+        { "id": "mellow", "text": I18n.trFor("audioHub", "Mellow") },
+        { "id": "relaxed", "text": I18n.trFor("audioHub", "Relaxed") },
+        { "id": "vocal", "text": I18n.trFor("audioHub", "Vocal") },
+        { "id": "treble-boost", "text": I18n.trFor("audioHub", "Treble boost") },
+        { "id": "bass-boost", "text": I18n.trFor("audioHub", "Bass boost") },
+        { "id": "speech", "text": I18n.trFor("audioHub", "Speech") }
+    ]
+    readonly property var dseeModes: [
+        { "id": "off", "text": I18n.trFor("audioHub", "Off") },
+        { "id": "on", "text": I18n.trFor("audioHub", "On") },
+        { "id": "auto", "text": I18n.trFor("audioHub", "Auto") }
     ]
 
     // ------------------------------------------------------------ helpers
@@ -77,6 +99,10 @@ PluginComponent {
         return "speaker";
     }
 
+    function sinkOf(dev) {
+        return dev && dev.sink ? ((hub.sinks || []).find(s => s.name === dev.sink) || null) : null;
+    }
+
     function noiseIcon(mode) {
         const m = noiseModes.find(x => x.id === mode);
         return m ? m.icon : "";
@@ -91,13 +117,31 @@ PluginComponent {
         return dev && dev.control === "galaxy" ? 4 : 20;
     }
 
-    function setBusy(mac, label) {
-        const b = Object.assign({}, busy);
+    function modesOf(dev) {
+        return Hub.visibleModes(dev, leDisabled);
+    }
+
+    function busyText(mac) {
+        const b = busy[mac];
+        if (!b)
+            return "";
+        const secs = Math.floor((now - b.since) / 1000);
+        if (secs < 2)
+            return b.label;
+        return (b.slowLabel || b.label) + " " + I18n.trFor("audioHub", "%1s").arg(secs);
+    }
+
+    function setBusy(mac, label, slowLabel) {
+        const b = Object.assign({}, PluginService.getGlobalVar("audioHub", "busy", {}));
         if (label)
-            b[mac] = label;
+            b[mac] = { "label": label, "slowLabel": slowLabel || "", "since": Date.now() };
         else
             delete b[mac];
-        busy = b;
+        PluginService.setGlobalVar("audioHub", "busy", b);
+    }
+
+    function kick() {
+        PluginService.setGlobalVar("audioHub", "kick", Date.now());
     }
 
     // ------------------------------------------------------------ backend calls
@@ -133,7 +177,7 @@ PluginComponent {
                 n[mac] = JSON.parse(out);
                 noise = n;
             } catch (e) {}
-        }, 15000);
+        }, 25000);
     }
 
     function refreshAllNoise() {
@@ -144,20 +188,24 @@ PluginComponent {
     }
 
     // Runs an action for a device, shows progress on its card and refreshes afterwards
-    function act(mac, label, args, after) {
-        setBusy(mac, label);
+    function act(mac, label, args, after, slowLabel) {
+        setBusy(mac, label, slowLabel);
         run("act." + args[0] + "." + mac, args, (out, code) => {
             setBusy(mac, "");
             if (code !== 0)
                 ToastService.showError(I18n.trFor("audioHub", "Audio Hub"), out || label);
             refresh();
+            kick();
             if (after)
                 after(code === 0);
-        }, 45000);
+        }, 60000);
     }
 
     function connectDevice(dev) {
-        act(dev.mac, I18n.trFor("audioHub", "Connecting…"), ["connect", dev.mac], ok => {
+        const args = ["connect", dev.mac];
+        if (leDisabled.indexOf(dev.mac) !== -1)
+            args.push("bredr");
+        act(dev.mac, I18n.trFor("audioHub", "Connecting…"), args, ok => {
             if (ok && dev.control !== "none")
                 refreshNoise(dev.mac);
         });
@@ -167,16 +215,32 @@ PluginComponent {
         act(dev.mac, I18n.trFor("audioHub", "Disconnecting…"), ["disconnect", dev.mac]);
     }
 
+    function powerOff(dev) {
+        act(dev.mac, I18n.trFor("audioHub", "Turning off…"), ["power-off", dev.mac]);
+    }
+
+    function toggleDevice(dev) {
+        if (!dev || busy[dev.mac])
+            return;
+        if (dev.connected)
+            disconnectDevice(dev);
+        else
+            connectDevice(dev);
+    }
+
     function setMode(dev, mode) {
         if (dev.activeMode === mode)
             return;
-        act(dev.mac, I18n.trFor("audioHub", "Switching to %1…").arg(modeLabels[mode]), ["set-mode", dev.mac, mode]);
+        act(dev.mac, I18n.trFor("audioHub", "Switching to %1…").arg(modeLabels[mode]), ["set-mode", dev.mac, mode], null, I18n.trFor("audioHub", "Reconnecting for %1…").arg(modeLabels[mode]));
     }
 
     function setNoise(dev, mode, level) {
         // Optimistic update so the buttons react immediately
         const n = Object.assign({}, noise);
-        n[dev.mac] = { "mode": mode, "level": level !== undefined ? level : ((noise[dev.mac] || {}).level || 0) };
+        n[dev.mac] = Object.assign({}, noise[dev.mac] || {}, {
+            "mode": mode,
+            "level": level !== undefined ? level : ((noise[dev.mac] || {}).level || 0)
+        });
         noise = n;
         const args = ["noise-set", dev.mac, mode];
         if (level !== undefined)
@@ -188,13 +252,45 @@ PluginComponent {
         const dev = activeDevice;
         if (!dev || dev.control === "none")
             return;
-        const cur = (noise[dev.mac] || {}).mode;
-        const next = cur === "anc" ? "ambient" : (cur === "ambient" ? "off" : "anc");
-        setNoise(dev, next);
+        setNoise(dev, Hub.nextNoise((noise[dev.mac] || {}).mode));
+    }
+
+    function setSonyEq(dev, preset) {
+        const n = Object.assign({}, noise);
+        n[dev.mac] = Object.assign({}, noise[dev.mac] || {}, { "eq": preset });
+        noise = n;
+        act(dev.mac, I18n.trFor("audioHub", "Equalizer…"), ["sony-eq", dev.mac, preset], () => refreshNoise(dev.mac));
+    }
+
+    function setDsee(dev, value) {
+        const d = Object.assign({}, dsee);
+        d[dev.mac] = value;
+        dsee = d;
+        PluginService.savePluginState("audioHub", "dsee", d);
+        act(dev.mac, I18n.trFor("audioHub", "DSEE…"), ["sony-dsee", dev.mac, value]);
     }
 
     function setSink(name) {
-        run("sink", ["set-sink", name], () => refresh(), 10000);
+        run("sink", ["set-sink", name], () => {
+            refresh();
+            kick();
+        }, 10000);
+    }
+
+    function setSource(name) {
+        run("source", ["set-source", name], () => refresh(), 10000);
+    }
+
+    function setVolume(sink, value) {
+        run("vol." + sink, ["set-volume", sink, String(value)], null, 10000);
+    }
+
+    function toggleMute(kind, name) {
+        run("mute." + kind, ["set-mute", kind, name, "toggle"], () => refresh(), 10000);
+    }
+
+    function setFavorite(dev) {
+        PluginService.savePluginData("audioHub", "favoriteMac", favoriteMac === dev.mac ? "" : dev.mac);
     }
 
     // Tap a device: use it if connected, connect it otherwise
@@ -206,6 +302,8 @@ PluginComponent {
     }
 
     // ------------------------------------------------------------ polling
+
+    Component.onCompleted: dsee = PluginService.loadPluginState("audioHub", "dsee", {}) || {}
 
     Timer {
         interval: root.popoutOpen ? 3000 : 8000
@@ -224,57 +322,171 @@ PluginComponent {
         onTriggered: root.refreshAllNoise()
     }
 
-    // ------------------------------------------------------------ bar pill
+    // Ticks the "Switching… 5s" counters while something is busy
+    Timer {
+        interval: 500
+        running: Object.keys(root.busy).length > 0
+        repeat: true
+        onTriggered: root.now = Date.now()
+        onRunningChanged: root.now = Date.now()
+    }
 
+    // The daemon (IPC, mode restore) and other bar instances poke us after they change something
+    Connections {
+        target: PluginService
+        function onGlobalVarChanged(pluginId, varName) {
+            if (pluginId !== "audioHub")
+                return;
+            if (varName === "kick")
+                root.refresh();
+            else if (varName === "noiseKick")
+                root.refreshAllNoise();
+        }
+    }
+
+    // ------------------------------------------------------------ bar pill
+    //   click:        open the popout, or toggle the favourite device (settings)
+    //   middle-click: the other one of those two
+    //   right-click:  cycle ANC / Ambient / Off on the active device
+    //   scroll:       switch output
+
+    property bool forcePopout: false
+
+    function openHubPopout() {
+        forcePopout = true;
+        triggerPopout();
+        forcePopout = false;
+    }
+
+    pillClickAction: root.clickFavorite && !root.forcePopout ? (() => root.toggleDevice(root.favoriteDevice)) : null
     pillRightClickAction: () => root.cycleNoise()
 
+    function middleClick() {
+        if (root.clickFavorite)
+            root.openHubPopout();
+        else
+            root.toggleDevice(root.favoriteDevice);
+    }
+
+    property real wheelAccum: 0
+    property real lastWheel: 0
+    function wheel(deltaY) {
+        // Touchpads send many small deltas: act once per notch, at most every 350ms
+        wheelAccum += deltaY;
+        if (Math.abs(wheelAccum) < 120 || Date.now() - lastWheel < 350)
+            return;
+        const sink = Hub.nextSink(hub, wheelAccum > 0 ? -1 : 1);
+        wheelAccum = 0;
+        lastWheel = Date.now();
+        if (sink && !sink.isDefault)
+            setSink(sink.name);
+    }
+
+    // DMS 2.1 pills only expose left/right click, so middle-click and scroll are
+    // caught here. Left/right presses aren't accepted and fall through to the pill.
+    component PillInput: MouseArea {
+        anchors.fill: parent
+        acceptedButtons: Qt.MiddleButton
+        onClicked: root.middleClick()
+        onWheel: wheel => {
+            if (wheel.angleDelta.y === 0) {
+                wheel.accepted = false;
+                return;
+            }
+            root.wheel(wheel.angleDelta.y);
+        }
+    }
+
+    // Icon shown in the pill: the favourite (dimmed while disconnected) in favourite
+    // mode when nothing Bluetooth is playing, otherwise what is playing
+    readonly property string hubPillIcon: {
+        if (btActive)
+            return deviceIcon(activeDevice);
+        if (clickFavorite && favoriteDevice && !favoriteDevice.connected)
+            return deviceIcon(favoriteDevice);
+        return sinkIcon(defaultSinkInfo);
+    }
+    readonly property color hubPillColor: {
+        if (favoriteDevice && busy[favoriteMac])
+            return Theme.surfaceVariantText;
+        return btActive ? Theme.primary : Theme.widgetIconColor;
+    }
+
     horizontalBarPill: Component {
-        Row {
-            spacing: Theme.spacingXS
+        Item {
+            implicitWidth: hRow.implicitWidth
+            implicitHeight: hRow.implicitHeight
+            width: implicitWidth
+            height: implicitHeight
 
-            DIcon {
-                name: root.btActive ? root.deviceIcon(root.activeDevice) : root.sinkIcon(root.defaultSinkInfo)
-                size: root.iconSize
-                color: root.btActive ? Theme.primary : Theme.widgetIconColor
-                anchors.verticalCenter: parent.verticalCenter
+            Row {
+                id: hRow
+                spacing: Theme.spacingXS
+
+                DIcon {
+                    name: root.hubPillIcon
+                    size: root.iconSize
+                    color: root.hubPillColor
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+
+                StyledText {
+                    visible: root.btActive && root.activeDevice.battery >= 0
+                    text: root.btActive ? root.activeDevice.battery + "%" : ""
+                    font.pixelSize: root.textSize
+                    color: Theme.widgetTextColor
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+
+                DIcon {
+                    visible: root.btActive && !!root.activeNoise && root.noiseIcon(root.activeNoise.mode) !== ""
+                    name: root.activeNoise ? (root.noiseIcon(root.activeNoise.mode) || "hearing") : "hearing"
+                    size: Math.round(root.iconSize * 0.8)
+                    color: Theme.widgetIconColor
+                    anchors.verticalCenter: parent.verticalCenter
+                }
             }
 
-            StyledText {
-                visible: root.btActive && root.activeDevice.battery >= 0
-                text: root.btActive ? root.activeDevice.battery + "%" : ""
-                font.pixelSize: root.textSize
-                color: Theme.widgetTextColor
-                anchors.verticalCenter: parent.verticalCenter
-            }
-
-            DIcon {
-                visible: root.btActive && !!root.activeNoise && root.noiseIcon(root.activeNoise.mode) !== ""
-                name: root.activeNoise ? (root.noiseIcon(root.activeNoise.mode) || "hearing") : "hearing"
-                size: Math.round(root.iconSize * 0.8)
-                color: Theme.widgetIconColor
-                anchors.verticalCenter: parent.verticalCenter
-            }
+            PillInput {}
         }
     }
 
     verticalBarPill: Component {
-        Column {
-            spacing: Theme.spacingXXS
+        Item {
+            implicitWidth: vCol.implicitWidth
+            implicitHeight: vCol.implicitHeight
+            width: implicitWidth
+            height: implicitHeight
 
-            DIcon {
-                name: root.btActive ? root.deviceIcon(root.activeDevice) : root.sinkIcon(root.defaultSinkInfo)
-                size: root.iconSize
-                color: root.btActive ? Theme.primary : Theme.widgetIconColor
-                anchors.horizontalCenter: parent.horizontalCenter
+            Column {
+                id: vCol
+                spacing: Theme.spacingXXS
+
+                DIcon {
+                    name: root.hubPillIcon
+                    size: root.iconSize
+                    color: root.hubPillColor
+                    anchors.horizontalCenter: parent.horizontalCenter
+                }
+
+                StyledText {
+                    visible: root.btActive && root.activeDevice.battery >= 0
+                    text: root.btActive ? String(root.activeDevice.battery) : ""
+                    font.pixelSize: root.textSize
+                    color: Theme.widgetTextColor
+                    anchors.horizontalCenter: parent.horizontalCenter
+                }
+
+                DIcon {
+                    visible: root.btActive && !!root.activeNoise && root.noiseIcon(root.activeNoise.mode) !== ""
+                    name: root.activeNoise ? (root.noiseIcon(root.activeNoise.mode) || "hearing") : "hearing"
+                    size: Math.round(root.iconSize * 0.8)
+                    color: Theme.widgetIconColor
+                    anchors.horizontalCenter: parent.horizontalCenter
+                }
             }
 
-            StyledText {
-                visible: root.btActive && root.activeDevice.battery >= 0
-                text: root.btActive ? String(root.activeDevice.battery) : ""
-                font.pixelSize: root.textSize
-                color: Theme.widgetTextColor
-                anchors.horizontalCenter: parent.horizontalCenter
-            }
+            PillInput {}
         }
     }
 
@@ -288,6 +500,8 @@ PluginComponent {
         const parts = [];
         if (root.activeDevice.activeMode)
             parts.push(root.modeLabels[root.activeDevice.activeMode]);
+        if (root.showCodec && root.activeDevice.codec)
+            parts.push(Hub.codecLabel(root.activeDevice.codec));
         if (root.activeNoise && root.noiseLabel(root.activeNoise.mode))
             parts.push(root.noiseLabel(root.activeNoise.mode));
         if (root.activeDevice.battery >= 0)
@@ -320,8 +534,61 @@ PluginComponent {
         color: Theme.surfaceVariantText
     }
 
+    // One row of a radio-style list (outputs, inputs)
+    component ChoiceRow: StyledRect {
+        id: choice
+        property string icon: ""
+        property string label: ""
+        property bool selected: false
+        property bool muted: false
+        signal picked
+
+        width: parent ? parent.width : 0
+        height: Theme.buttonHeightS + Theme.spacingS
+        radius: Theme.cornerRadius
+        color: choiceMouse.containsMouse ? Theme.surfaceContainerHighest : Theme.surfaceContainerHigh
+
+        MouseArea {
+            id: choiceMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: choice.picked()
+        }
+
+        Row {
+            anchors.fill: parent
+            anchors.leftMargin: Theme.spacingM
+            anchors.rightMargin: Theme.spacingM
+            spacing: Theme.spacingS
+
+            DIcon {
+                name: choice.selected ? "radio_button_checked" : "radio_button_unchecked"
+                size: Theme.iconSizeSmall
+                color: choice.selected ? Theme.primary : Theme.surfaceVariantText
+                anchors.verticalCenter: parent.verticalCenter
+            }
+
+            DIcon {
+                name: choice.icon
+                size: Theme.iconSizeSmall
+                color: choice.muted ? Theme.error : Theme.surfaceText
+                anchors.verticalCenter: parent.verticalCenter
+            }
+
+            StyledText {
+                width: parent.width - Theme.iconSizeSmall * 2 - Theme.spacingS * 2
+                text: choice.label
+                elide: Text.ElideRight
+                font.pixelSize: Theme.fontSizeMedium
+                color: choice.selected ? Theme.primary : Theme.surfaceText
+                anchors.verticalCenter: parent.verticalCenter
+            }
+        }
+    }
+
     popoutWidth: 440
-    popoutHeight: 620
+    popoutHeight: 680
 
     popoutContent: Component {
         PopoutComponent {
@@ -362,9 +629,13 @@ PluginComponent {
                             required property var modelData
                             readonly property var dev: modelData
                             readonly property var nz: root.noise[dev.mac] || null
-                            readonly property string busyText: root.busy[dev.mac] || ""
+                            readonly property string busyText: root.busyText(dev.mac)
+                            readonly property bool idle: !root.busy[dev.mac]
                             readonly property bool playing: dev.connected && dev.sink !== "" && dev.sink === root.hub.defaultSink
                             readonly property bool hasNoise: dev.connected && dev.control !== "none" && !(nz && nz.mode === "unsupported")
+                            readonly property var modes: root.modesOf(dev)
+                            readonly property var sink: root.sinkOf(dev)
+                            readonly property bool isFavorite: root.favoriteMac === dev.mac
 
                             width: body.width
                             height: cardCol.implicitHeight + Theme.spacingM * 2
@@ -379,7 +650,7 @@ PluginComponent {
                                 anchors.margins: Theme.spacingM
                                 spacing: Theme.spacingS
 
-                                // Header: icon, name, status, connect button
+                                // Header: icon, name, status, favourite + connect buttons
                                 Item {
                                     width: parent.width
                                     height: Theme.buttonHeightS
@@ -396,7 +667,7 @@ PluginComponent {
                                     Column {
                                         anchors.left: devIcon.right
                                         anchors.leftMargin: Theme.spacingS
-                                        anchors.right: connectBtn.left
+                                        anchors.right: favBtn.left
                                         anchors.rightMargin: Theme.spacingS
                                         anchors.verticalCenter: parent.verticalCenter
 
@@ -420,12 +691,40 @@ PluginComponent {
                                                 if (!card.dev.connected)
                                                     return I18n.trFor("audioHub", "Not connected");
                                                 const p = [];
-                                                if (card.dev.battery >= 0)
+                                                const bt = card.nz && card.nz.batteries;
+                                                if (bt && (bt.left >= 0 || bt.right >= 0)) {
+                                                    p.push(I18n.trFor("audioHub", "L %1% · R %2%").arg(bt.left).arg(bt.right) + (bt.case >= 0 ? " · " + I18n.trFor("audioHub", "Case %1%").arg(bt.case) : ""));
+                                                } else if (card.dev.battery >= 0) {
                                                     p.push(card.dev.battery + "%");
+                                                }
                                                 p.push(card.playing ? I18n.trFor("audioHub", "Playing") : I18n.trFor("audioHub", "Connected"));
+                                                if (root.showCodec && card.dev.codec)
+                                                    p.push(Hub.codecLabel(card.dev.codec));
                                                 return p.join(" · ");
                                             }
                                         }
+                                    }
+
+                                    DIconButton {
+                                        id: favBtn
+                                        anchors.right: powerBtn.visible ? powerBtn.left : connectBtn.left
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        iconName: "star"
+                                        iconFilled: card.isFavorite
+                                        iconColor: card.isFavorite ? Theme.primary : Theme.surfaceVariantText
+                                        tooltipText: card.isFavorite ? I18n.trFor("audioHub", "Favourite (one-click / keybind toggle)") : I18n.trFor("audioHub", "Make favourite")
+                                        onClicked: root.setFavorite(card.dev)
+                                    }
+
+                                    DIconButton {
+                                        id: powerBtn
+                                        visible: card.dev.connected && card.dev.canPowerOff === true
+                                        anchors.right: connectBtn.left
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        iconName: "power_settings_new"
+                                        tooltipText: I18n.trFor("audioHub", "Turn off")
+                                        enabled: card.idle
+                                        onClicked: root.powerOff(card.dev)
                                     }
 
                                     DIconButton {
@@ -434,27 +733,27 @@ PluginComponent {
                                         anchors.verticalCenter: parent.verticalCenter
                                         iconName: card.dev.connected ? "link_off" : "link"
                                         tooltipText: card.dev.connected ? I18n.trFor("audioHub", "Disconnect") : I18n.trFor("audioHub", "Connect")
-                                        enabled: card.busyText === ""
-                                        onClicked: card.dev.connected ? root.disconnectDevice(card.dev) : root.connectDevice(card.dev)
+                                        enabled: card.idle
+                                        onClicked: root.toggleDevice(card.dev)
                                     }
                                 }
 
                                 // Audio mode (icons; label shows on the selected one)
                                 DButtonGroup {
-                                    visible: card.dev.connected && card.dev.modes.length > 0
-                                    enabled: card.busyText === ""
+                                    visible: card.dev.connected && card.modes.length > 0
+                                    enabled: card.idle
                                     size: "small"
                                     checkEnabled: false
                                     labelOnlySelected: true
-                                    model: card.dev.modes.map(m => ({
+                                    model: card.modes.map(m => ({
                                                 "text": root.modeLabels[m.id],
                                                 "icon": m.icon,
                                                 "tooltip": root.modeLabels[m.id]
                                             }))
-                                    currentIndex: card.dev.modes.findIndex(m => m.id === card.dev.activeMode)
+                                    currentIndex: card.modes.findIndex(m => m.id === card.dev.activeMode)
                                     onSelectionChanged: (index, selected) => {
                                         if (selected)
-                                            root.setMode(card.dev, card.dev.modes[index].id);
+                                            root.setMode(card.dev, card.modes[index].id);
                                     }
                                 }
 
@@ -466,10 +765,39 @@ PluginComponent {
                                     onClicked: root.setSink(card.dev.sink)
                                 }
 
+                                // Volume of this device's output
+                                DSlider {
+                                    id: volSlider
+                                    visible: !!card.sink
+                                    width: parent.width
+                                    minimum: 0
+                                    maximum: 100
+                                    unit: "%"
+                                    startIcon: card.sink && card.sink.mute ? "volume_off" : "volume_up"
+                                    Accessible.name: I18n.trFor("audioHub", "Volume")
+
+                                    Binding on value {
+                                        value: card.sink ? Math.min(100, card.sink.volume) : 0
+                                        when: !volSlider.isDragging
+                                    }
+
+                                    onSliderValueChanged: newValue => {
+                                        volDebounce.level = newValue;
+                                        volDebounce.restart();
+                                    }
+
+                                    Timer {
+                                        id: volDebounce
+                                        property int level: 0
+                                        interval: 120
+                                        onTriggered: if (card.sink) root.setVolume(card.sink.name, level)
+                                    }
+                                }
+
                                 // Noise control
                                 DButtonGroup {
                                     visible: card.hasNoise
-                                    enabled: card.busyText === ""
+                                    enabled: card.idle
                                     size: "small"
                                     checkEnabled: false
                                     model: root.noiseModes.map(m => ({
@@ -511,6 +839,69 @@ PluginComponent {
                                     }
                                 }
 
+                                // Sony: equalizer + DSEE
+                                Item {
+                                    visible: card.hasNoise && card.dev.control === "sony"
+                                    width: parent.width
+                                    height: eqDropdown.height
+
+                                    StyledText {
+                                        text: I18n.trFor("audioHub", "Equalizer")
+                                        font.pixelSize: Theme.fontSizeMedium
+                                        color: Theme.surfaceText
+                                        anchors.left: parent.left
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+
+                                    DDropdown {
+                                        id: eqDropdown
+                                        readonly property string syncedValue: card.nz && card.nz.eq ? card.nz.eq : ""
+                                        onSyncedValueChanged: currentValue = syncedValue
+                                        anchors.right: parent.right
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        showLabel: false
+                                        dropdownWidth: 180
+                                        enabled: card.idle
+                                        options: root.sonyEqPresets.map(p => p.text)
+                                        optionValues: root.sonyEqPresets.map(p => p.id)
+                                        onValueChanged: value => {
+                                            if (value !== syncedValue)
+                                                root.setSonyEq(card.dev, value);
+                                        }
+                                    }
+                                }
+
+                                Item {
+                                    visible: card.hasNoise && card.dev.control === "sony"
+                                    width: parent.width
+                                    height: dseeGroup.height
+
+                                    StyledText {
+                                        text: I18n.trFor("audioHub", "DSEE upscaling")
+                                        font.pixelSize: Theme.fontSizeMedium
+                                        color: Theme.surfaceText
+                                        anchors.left: parent.left
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+
+                                    DButtonGroup {
+                                        id: dseeGroup
+                                        anchors.right: parent.right
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        enabled: card.idle
+                                        size: "small"
+                                        checkEnabled: false
+                                        model: root.dseeModes.map(m => ({
+                                                    "text": m.text
+                                                }))
+                                        currentIndex: root.dseeModes.findIndex(m => m.id === root.dsee[card.dev.mac])
+                                        onSelectionChanged: (index, selected) => {
+                                            if (selected)
+                                                root.setDsee(card.dev, root.dseeModes[index].id);
+                                        }
+                                    }
+                                }
+
                                 StyledText {
                                     visible: card.dev.connected && card.dev.control !== "none" && !!card.nz && card.nz.mode === "unsupported"
                                     width: parent.width
@@ -531,51 +922,53 @@ PluginComponent {
                     Repeater {
                         model: root.hub.sinks || []
 
-                        delegate: StyledRect {
-                            id: sinkRow
+                        delegate: ChoiceRow {
                             required property var modelData
                             width: body.width
-                            height: Theme.buttonHeightS + Theme.spacingS
-                            radius: Theme.cornerRadius
-                            color: sinkMouse.containsMouse ? Theme.surfaceContainerHighest : Theme.surfaceContainerHigh
+                            icon: root.sinkIcon(modelData)
+                            label: modelData.description
+                            selected: modelData.isDefault
+                            muted: modelData.mute
+                            onPicked: root.setSink(modelData.name)
+                        }
+                    }
 
-                            Row {
-                                anchors.fill: parent
-                                anchors.leftMargin: Theme.spacingM
-                                anchors.rightMargin: Theme.spacingM
-                                spacing: Theme.spacingS
+                    // ---------- Inputs
+                    Item {
+                        width: body.width
+                        height: Math.max(inputLabel.implicitHeight, micMute.height)
+                        visible: (root.hub.sources || []).length > 0
 
-                                DIcon {
-                                    name: sinkRow.modelData.isDefault ? "radio_button_checked" : "radio_button_unchecked"
-                                    size: Theme.iconSizeSmall
-                                    color: sinkRow.modelData.isDefault ? Theme.primary : Theme.surfaceVariantText
-                                    anchors.verticalCenter: parent.verticalCenter
-                                }
+                        SectionLabel {
+                            id: inputLabel
+                            text: I18n.trFor("audioHub", "Microphone")
+                            anchors.left: parent.left
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
 
-                                DIcon {
-                                    name: root.sinkIcon(sinkRow.modelData)
-                                    size: Theme.iconSizeSmall
-                                    color: Theme.surfaceText
-                                    anchors.verticalCenter: parent.verticalCenter
-                                }
+                        DIconButton {
+                            id: micMute
+                            visible: !!root.defaultSourceInfo
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            iconName: root.defaultSourceInfo && root.defaultSourceInfo.mute ? "mic_off" : "mic"
+                            iconColor: root.defaultSourceInfo && root.defaultSourceInfo.mute ? Theme.error : Theme.surfaceText
+                            tooltipText: root.defaultSourceInfo && root.defaultSourceInfo.mute ? I18n.trFor("audioHub", "Unmute microphone") : I18n.trFor("audioHub", "Mute microphone")
+                            onClicked: root.toggleMute("source", root.defaultSourceInfo.name)
+                        }
+                    }
 
-                                StyledText {
-                                    width: parent.width - Theme.iconSizeSmall * 2 - Theme.spacingS * 2
-                                    text: sinkRow.modelData.description
-                                    elide: Text.ElideRight
-                                    font.pixelSize: Theme.fontSizeMedium
-                                    color: sinkRow.modelData.isDefault ? Theme.primary : Theme.surfaceText
-                                    anchors.verticalCenter: parent.verticalCenter
-                                }
-                            }
+                    Repeater {
+                        model: root.hub.sources || []
 
-                            MouseArea {
-                                id: sinkMouse
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: root.setSink(sinkRow.modelData.name)
-                            }
+                        delegate: ChoiceRow {
+                            required property var modelData
+                            width: body.width
+                            icon: modelData.mute ? "mic_off" : (modelData.bluetooth ? "headset_mic" : "mic")
+                            label: modelData.description
+                            selected: modelData.isDefault
+                            muted: modelData.mute
+                            onPicked: root.setSource(modelData.name)
                         }
                     }
                 }
