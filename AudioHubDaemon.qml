@@ -154,10 +154,12 @@ PluginComponent {
         onTriggered: root.refresh()
     }
 
-    // Noise state is read over the headset's control channel: poll it gently, and
-    // right away when a popout opens, a device connects or something changed it
+    // Noise state: sonyd (and the earbuds daemon) answer from their own cached state,
+    // which the headset keeps up to date when its buttons or another app change it, so
+    // this is cheap (~30ms) and doesn't touch the headset. Poll often so the bar follows
+    // those changes; also right away when a popout opens or a device connects.
     Timer {
-        interval: 30000
+        interval: root.fast ? 1500 : 3000
         running: Hub.connectedDevices(root.hub).some(d => d.control !== "none")
         repeat: true
         triggeredOnStart: true
@@ -176,12 +178,42 @@ PluginComponent {
             } catch (e) {
                 return;
             }
+            // Right after sonyd connects, its snapshot still shows the previous session's
+            // "stale" errors until its first refresh, so only believe "dead" once it has
+            // lasted 15 s. Give sonyd's own reconnect 8 s before calling it "down".
+            const now = Date.now();
+            const since = (prev[mac] || {}).since || 0;
+            if (n.channel === "dead") {
+                if (!deadSince[mac])
+                    deadSince[mac] = now;
+            } else {
+                delete deadSince[mac];
+            }
+            if ((deadSince[mac] && now - deadSince[mac] > 15000) || (n.channel === "down" && since && now - since > 8000))
+                resetSony(mac, n.channel);
             const all = Object.assign({}, PluginService.getGlobalVar("audioHub", "noise", {}));
             if (JSON.stringify(all[mac]) === JSON.stringify(n))
                 return;
             all[mac] = n;
             PluginService.setGlobalVar("audioHub", "noise", all);
         }, 25000);
+    }
+
+    // Restart sonyd in the background (at most every 45 s) when it can't talk to a connected
+    // Sony headset, so the user's next click works right away:
+    //  - "down": after the headset was off for a while, sonyd only retries every 30 s
+    //  - "dead": its control channel sometimes comes up dead after a reconnect, and every
+    //    command then times out
+    property real lastSonyReset: 0
+    property var deadSince: ({})   // mac -> when noise-get first said "dead"
+    function resetSony(mac, why) {
+        const busy = PluginService.getGlobalVar("audioHub", "busy", {});
+        if (busy[mac] || Date.now() - lastSonyReset < 45000)
+            return;
+        lastSonyReset = Date.now();
+        console.info("audioHub: sonyd channel " + why + ", restarting sonyd");
+        delete deadSince[mac];
+        run("sonyReset", ["sony-reset", mac], () => refreshNoise(mac), 30000);
     }
 
     function refreshAllNoise() {
@@ -216,7 +248,7 @@ PluginComponent {
             // Right after connecting, BlueZ says connected but PipeWire has no card yet.
             // Count that as not connected, so the card showing up is seen as the reconnect.
             const ready = dev.connected && dev.cardId >= 0;
-            next[dev.mac] = { "connected": ready, "mode": dev.activeMode, "cardId": dev.cardId };
+            next[dev.mac] = { "connected": ready, "mode": dev.activeMode, "cardId": dev.cardId, "since": ready ? (p.since || 0) : 0 };
             if (!ready)
                 return;
 
@@ -224,6 +256,8 @@ PluginComponent {
             // reconnect within a few seconds, between two polls, so a new PipeWire card
             // (new id) counts as a reconnect too.
             const reconnected = !p.connected || p.cardId !== dev.cardId;
+            if (reconnected)
+                next[dev.mac].since = Date.now();
             if (reconnected && !firstPoll && restoreMode && !recentlyBusy(dev.mac))
                 scheduleRestore(dev.mac);
             if (reconnected && !firstPoll && dev.control !== "none")

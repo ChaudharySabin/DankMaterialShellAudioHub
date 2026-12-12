@@ -1,0 +1,16 @@
+
+# --- backup defaults (2026-12-12) ---
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+node_modules/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
+desktop.ini
+~$*
+.~lock.*

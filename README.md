@@ -114,6 +114,18 @@ bearer <MAC> le
 pair <MAC>
 ```
 
+### Wear detection / play-pause from the headset
+
+Headsets like the WH-1000XM6 only pause when you take them off if they know something is
+playing. Phones tell them; on Linux that's `mpris-proxy` (part of BlueZ), which isn't running
+by default:
+
+```bash
+systemctl --user enable --now mpris-proxy
+```
+
+Without it, take-off-to-pause only works after you've pressed play/pause on the headset once.
+
 ## Known issues
 
 - **Disconnect doesn't stick for LE-paired devices.** After a disconnect, BlueZ reconnects a
@@ -123,15 +135,22 @@ pair <MAC>
   LE Audio modes.
 - **Headset mode isn't restored on reconnect**: WirePlumber's Bluetooth autoswitch puts the device
   back on A2DP whenever nothing is using the mic, so restoring it would be undone right away.
-- `sonyd` sometimes keeps a dead control channel after many reconnects. The backend restarts it
-  and retries once.
+- **`earbuds` breaks Sony controls.** Every `earbuds` call starts its background daemon, and while
+  it runs, `sonyd`'s control channel to a Sony headset dies within seconds (commands then fail
+  with "Timeout waiting for ACK"). The plugin only calls `earbuds` for a connected Galaxy device;
+  if you use both brands, stop it with `earbuds -k` when you switch back to the Sony.
+- **`sonyd` is slow to notice a Sony headset coming back.** After the headset has been off for a
+  while (e.g. auto power-off), `sonyd` only retries every 30 s, and after some reconnects its
+  control channel comes up dead (every command times out). The daemon spots both and restarts
+  `sonyd` (at most every 45 s), so the controls work within about 15 s of the headset connecting.
+- If a Sony headset's buttons or wear detection stop reaching the PC, turn the headset off and on.
 
 ## How it works
 
 - `bin/audio-hub` — bash backend that does all the system work (`bluetoothctl`, `busctl`, `pactl`,
   `sonyctl`, `earbuds`) and prints JSON. `bin/audio-hub --help` lists every command.
 - `AudioHubDaemon.qml` — runs once and is the only thing that polls: status every 6 s (every 2 s
-  while a popout is open or an action runs), noise state every 30 s. Also IPC, mode restore and
+  while a popout is open or an action runs), noise state every 3 s (1.5 s with a popout open; served from `sonyd`'s cache, so it doesn't touch the headset). Also IPC, mode restore and
   battery toasts.
 - `AudioHubWidget.qml` — bar icon, popout and Control Center tile (one per bar). Shows what the
   daemon shares and runs actions.
@@ -142,6 +161,8 @@ bin/audio-hub status | jq      # what the widget sees
 ```
 
 Logs: `journalctl --user -f | grep -i audiohub`, or run DMS from a terminal.
+
+Background, evidence and open questions: [docs/FINDINGS.md](docs/FINDINGS.md).
 
 ## Development
 

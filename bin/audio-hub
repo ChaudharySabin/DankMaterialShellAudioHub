@@ -16,6 +16,7 @@
 #   audio-hub noise-set <MAC> <anc|ambient|off> [level]
 #   audio-hub sony-eq <MAC> <preset>    off | bright | excited | mellow | relaxed | vocal | treble-boost | bass-boost | speech
 #   audio-hub sony-dsee <MAC> <on|off|auto>
+#   audio-hub sony-reset <MAC>          restart sonyd when its control channel is dead
 #   audio-hub power-off <MAC>           turn the headset off (Sony only, via bin/sony-power-off)
 #
 # Needs: bluez (bluetoothctl), pipewire-pulse (pactl), wireplumber, jq.
@@ -287,7 +288,10 @@ ensure_profile() {  # MAC mode bearer
         wait_for 10 profile_ready "$mac" "$mode" && return 0
     fi
 
-    # 3. Last resort: full disconnect + reconnect over the wanted bearer.
+    # 3. Last resort: full disconnect + reconnect over the wanted bearer. Not for LE:
+    #    when the LE link won't come up (it connects and drops at once, e.g. a stale LE
+    #    bond), this only cuts the working Classic audio for another ~40 s of waiting.
+    [[ "$3" == le ]] && return 1
     bluetoothctl disconnect "$mac" >/dev/null 2>&1 || true
     wait_for 5 is_disconnected "$mac"
     timeout 20 bluetoothctl connect "$mac" >/dev/null 2>&1 || return 1
@@ -302,7 +306,14 @@ cmd_set_mode() {
         *) die "unknown mode $mode" ;;
     esac
 
-    ensure_profile "$mac" "$mode" "$bearer" || die "mode $mode is not available on this device right now"
+    local old_bearer
+    old_bearer=$(busctl --system get-property org.bluez "/org/bluez/hci0/dev_${mac//:/_}" org.bluez.Device1 PreferredBearer 2>/dev/null | awk -F'"' '{print $2}')
+    if ! ensure_profile "$mac" "$mode" "$bearer"; then
+        # Don't leave the device preferring a link that just failed
+        [[ -n "$old_bearer" ]] && bluetoothctl bearer "$mac" "$old_bearer" >/dev/null 2>&1
+        [[ "$bearer" == le ]] && die "the headset didn't bring up its LE Audio link. Turn it off and on; if that doesn't help, re-pair it over LE (see README)"
+        die "mode $mode is not available on this device right now"
+    fi
     profile=$(pick_profile "$mac" "$mode")
 
     pactl set-card-profile "$(card_of "$mac")" "$profile" || die "could not switch to $profile"
@@ -317,7 +328,11 @@ cmd_set_mode() {
 
 # ---------------------------------------------------------------- device controls
 
-name_of() { bluetoothctl info "$1" 2>/dev/null | sed -nE 's/^\s*Name: (.*)/\1/p' | head -1; }
+name_of() {  # MAC -> name (D-Bus, not bluetoothctl: noise-get calls this on every poll)
+    busctl --system --json=short get-property org.bluez "/org/bluez/hci0/dev_${1//:/_}" org.bluez.Device1 Alias 2>/dev/null \
+        | jq -r '.data // empty' 2>/dev/null \
+        || bluetoothctl info "$1" 2>/dev/null | sed -nE 's/^\s*Name: (.*)/\1/p' | head -1
+}
 
 noise_json() {  # mode [level] [extra-json]
     local x="${3:-}"
@@ -332,20 +347,29 @@ cmd_noise_get() {
         sony)
             need sonyctl || { noise_json unsupported; return; }
             sonyd_up || { noise_json unknown; return; }
-            out=$(timeout 10 sonyctl info 2>/dev/null) || { noise_json unknown; return; }
-            eq=$(timeout 10 sonyctl eq get 2>/dev/null | sed -nE 's/^Preset: (.*)/\1/p' | head -1)
-            eq="${eq,,}"; eq="${eq// /-}"
-            local x
-            x=$(jq -nc --arg eq "$eq" '{eq: $eq}')
-            line=$(awk '/Noise Control:/{getline; gsub(/^ +/, ""); print; exit}' <<<"$out")
-            case "$line" in
-                "Noise Cancelling"*) noise_json anc 0 "$x" ;;
-                Ambient*) noise_json ambient "$(grep -oE '[0-9]+' <<<"$line" | head -1)" "$x" ;;
-                Off*) noise_json off 0 "$x" ;;
-                *) noise_json unknown 0 "$x" ;;
-            esac ;;
+            # Read sonyd's snapshot. Don't use `sonyctl info` / `eq get` here: they make sonyd
+            # re-query the headset, and frequent queries colliding with sonyd's own refresh
+            # leave its control channel dead ("Timeout waiting for ACK" on the next command).
+            out=$(sony_snapshot) || { noise_json unknown; return; }
+            # channel: "down" = sonyd isn't connected to the headset (after the headset was off,
+            # sonyd only retries every 30 s); "dead" = connected, but every command times out
+            # (happens after reconnects). The daemon restarts sonyd in both cases.
+            jq -c --arg mac "$mac" '
+                if (.connected // false) | not then {mode: "unknown", level: 0, channel: "down"}
+                elif (.address // "" | ascii_upcase) != $mac then {mode: "unknown", level: 0}
+                else {
+                    mode: ({cancelling: "anc", ambient: "ambient", off: "off"}[.noiseControl.mode // ""] // "unknown"),
+                    level: (if .noiseControl.mode == "ambient" then (.noiseControl.ambientLevel // 0) else 0 end),
+                    eq: (.equalizer.presetName // "" | ascii_downcase | gsub(" "; "-")),
+                    channel: (if .features.noiseControl.availability == "stale"
+                                 and ((.features.noiseControl.error // "") | test("Timeout|disconnected"))
+                              then "dead" else "ok" end)
+                } end' <<<"$out" 2>/dev/null || noise_json unknown ;;
         galaxy)
             need earbuds || { noise_json unsupported; return; }
+            # Every earbuds call starts its background daemon, and that daemon breaks
+            # sonyd's control channel to Sony headsets. Only call it for connected Buds.
+            is_connected "$mac" || { noise_json unknown; return; }
             out=$(timeout 10 earbuds -s "$mac" status -o json 2>/dev/null) || { noise_json unknown; return; }
             jq -c '[.. | objects | select(has("noise_reduction"))][0] as $s
                    | (if $s == null then {mode: "unknown", level: 0}
@@ -400,6 +424,28 @@ sonyd_up() { ! sonyd_managed || { systemctl --user is-active --quiet sonyd && [[
 # Ready = sonyd has the headset's control channel (status answers before that; battery doesn't)
 sony_ready() { sonyd_up && timeout 3 sonyctl battery 2>/dev/null | grep -q "^Battery:"; }
 
+# sonyd's cached state of the headset, straight from its socket (read-only: no headset traffic)
+sony_snapshot() {
+    need python3 || return 1
+    timeout 3 python3 -I - "$SONYD_SOCKET" <<'PY'
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(2)
+s.connect(sys.argv[1])
+s.sendall(b'{"version":1,"id":1,"method":"snapshot"}\n')
+buf = b""
+while not buf.endswith(b"\n"):
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    buf += chunk
+r = json.loads(buf)
+if not r.get("ok"):
+    sys.exit(1)
+print(json.dumps(r["data"]))
+PY
+}
+
 sony() {  # sonyctl args...
     local out rc
     sonyd_up || { echo "sonyd is not running"; return 1; }
@@ -419,6 +465,14 @@ sony() {  # sonyctl args...
 need_sony() {
     [[ "$(control_of "$(name_of "$1")")" == sony ]] || die "not a Sony device"
     need sonyctl || die "sonyctl not found (install sony-device-center)"
+}
+
+cmd_sony_reset() {  # restart sonyd and wait until the headset answers again
+    need_sony "$1"
+    sonyd_managed || die "sonyd isn't a systemd user service; restart it yourself"
+    systemctl --user restart sonyd >/dev/null 2>&1 || die "could not restart sonyd"
+    wait_for 20 sony_ready || die "sonyd restarted, but the headset's control channel didn't come back"
+    echo "sony controls reconnected"
 }
 
 cmd_sony_eq() {
@@ -477,8 +531,9 @@ case "$cmd" in
     noise-get)  [[ $# -ge 1 ]] || die "usage: noise-get <MAC>";         cmd_noise_get "$1" ;;
     noise-set)  [[ $# -ge 2 ]] || die "usage: noise-set <MAC> <mode> [level]"; cmd_noise_set "$@" ;;
     sony-eq)    [[ $# -ge 2 ]] || die "usage: sony-eq <MAC> <preset>";  cmd_sony_eq "$1" "$2" ;;
+    sony-reset) [[ $# -ge 1 ]] || die "usage: sony-reset <MAC>";        cmd_sony_reset "$1" ;;
     sony-dsee)  [[ $# -ge 2 ]] || die "usage: sony-dsee <MAC> on|off|auto"; cmd_sony_dsee "$1" "$2" ;;
     power-off)  [[ $# -ge 1 ]] || die "usage: power-off <MAC>";         cmd_power_off "$1" ;;
-    -h|--help|help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//' ;;
+    -h|--help|help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//' ;;
     *) die "unknown command: $cmd (try --help)" ;;
 esac

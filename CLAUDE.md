@@ -7,12 +7,13 @@ switch outputs, connect devices, switch Hi-Fi / LE Audio modes, and control ANC 
 
 - `plugin.json` — manifest (composite: `components.daemon` + `components.widget`, plus `settings`). Plugin id is `audioHub` (must match every `I18n.trFor("audioHub", …)` call).
 - `AudioHubWidget.qml` — bar pills, popout, Control Center tile. Created once per bar (3 instances here), so nothing here may run "once": no IPC, toasts or restores.
-- `AudioHubDaemon.qml` — created once. **The only poller**: runs `status` (6 s, 2 s while a popout is open or an action runs) and `noise-get` (30 s) and publishes the results as `PluginService` global vars `hub` / `noise`. Also the IPC handler (`dms ipc call audioHub …`), remember/restore last mode, low-battery toasts. Widgets talk back through globals `kick` (refresh now), `noiseKick` (`{mac}` or all), `openPopouts` (count), `busy`.
+- `AudioHubDaemon.qml` — created once. **The only poller**: runs `status` (6 s, 2 s while a popout is open or an action runs) and `noise-get` (3 s, 1.5 s with a popout open: `sonyd` answers from its cache, so it's cheap) and publishes the results as `PluginService` global vars `hub` / `noise`. Also the IPC handler (`dms ipc call audioHub …`), remember/restore last mode, low-battery toasts. Widgets talk back through globals `kick` (refresh now), `noiseKick` (`{mac}` or all), `openPopouts` (count), `busy`.
 - `AudioHubSettings.qml` — settings page (`PluginSettings`).
 - `AudioHub.js` — shared pure helpers (`.pragma library`).
 - `bin/audio-hub` — bash backend. **All system work happens here** (bluetoothctl, pactl, sonyctl, earbuds). It prints JSON or a one-line message; non-zero exit = error, and its stdout is shown to the user in a toast.
 - `bin/sony-power-off` — Python helper: powers a Sony headset off over its RFCOMM control channel (SDP lookup via libbluetooth, Gadgetbridge framing; V2 payload `24 03 01`, V1 `22 00 01`). `sonyctl` can't do this. The channel takes one client, so `audio-hub power-off` stops `sonyd` around it. Must stay executable.
 - `README.md` — user-facing install docs.
+- `docs/FINDINGS.md` — what we learned about sonyd, earbuds, BlueZ, wear detection etc., with evidence. Read it before debugging Sony/Bluetooth behaviour, and add to it when you learn something new.
 
 Keep this split: UI in QML, system calls in the script. Don't run shell commands directly from QML.
 
@@ -27,16 +28,18 @@ audio-hub set-source <source-name>
 audio-hub set-volume <sink> <0-150>
 audio-hub set-mute sink|source <name> [toggle|1|0]
 audio-hub set-mode <MAC> hifi|lowlat|lowlat_mic|call
-audio-hub noise-get <MAC>             # {"mode": anc|ambient|off|unknown|unsupported, "level": N, "eq"?, "batteries"?}
+audio-hub noise-get <MAC>             # {"mode": anc|ambient|off|unknown|unsupported, "level": N, "eq"?, "batteries"?, "channel"?: ok|down|dead (Sony)}
 audio-hub noise-set <MAC> anc|ambient|off [level]
 audio-hub sony-eq <MAC> <preset>
 audio-hub sony-dsee <MAC> on|off|auto
 audio-hub power-off <MAC>             # Sony only; status shows canPowerOff
+audio-hub sony-reset <MAC>            # restart sonyd and wait for the headset; the daemon runs it when noise-get says channel down (>8 s after reconnect) or dead (for >15 s: right after sonyd connects, the snapshot still shows the old session's stale errors)
 ```
 
 - Modes map to PipeWire card profiles: `hifi` → `a2dp-sink*` (prefers LDAC), `lowlat` → `bap-sink`, `lowlat_mic` → `bap-duplex`, `call` → `headset-head-unit*`.
 - If the wanted profile isn't on the card, the script first connects just that service's UUID (fast), then falls back to `bluetoothctl bearer <MAC> le|bredr` + reconnect.
 - Each device has `cardId` (PipeWire card index, new on every reconnect); the daemon uses it to spot reconnects that happen between polls.
+- Sony `noise-get` reads `sonyd`'s snapshot over its socket (never `sonyctl info`: that makes sonyd query the headset). Galaxy `noise-get` only calls `earbuds` for a connected device: every `earbuds` call starts its daemon, and that daemon kills `sonyd`'s control channel.
 - Device type comes from the name (`control_of`): `sony` → `sonyctl` (AUR `sony-device-center`, daemon `sonyd`), `galaxy` → `earbuds` (AUR), else `none`.
 - Uses `pactl -f json` + `jq` for parsing. Keep it `bash -n` clean; run `shellcheck -S warning bin/audio-hub` if available.
 - The file must stay executable in git (`git update-index --chmod=+x bin/audio-hub`).
@@ -79,3 +82,4 @@ bin/audio-hub status | jq                # backend on its own
 - Adapter: MediaTek, BT 5.3, LE Audio capable. BlueZ has `Experimental`/`KernelExperimental = true`.
 - New LE pairings must be done in `bluetoothctl` (`scan le`, `bearer <MAC> le`, `pair`) with the device in pairing mode; pairing from the DMS Bluetooth menu only pairs Classic.
 - Media keys are handled by niri binds + `playerctld` (systemd user service); not this plugin's job.
+- `mpris-proxy` (BlueZ user service, enabled) tells the headset what's playing over AVRCP. Without it the XM6's take-off-to-pause only works after a touch play/pause.
